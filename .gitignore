@@ -221,3 +221,10 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local dashboard and SDK runtime data
+.DS_Store
+/data/
+*.sqlite3-wal
+*.sqlite3-shm
+/.idea/

@@ -1,0 +1,4 @@
+services:
+  market-data:
+    platform: linux/amd64
+    build: .

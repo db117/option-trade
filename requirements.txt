@@ -1,0 +1,3 @@
+ctp-python==6.7.13
+openctp-tts==6.7.2.3
+openctp-ctpopt==3.7.0.5
