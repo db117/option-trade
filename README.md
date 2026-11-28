@@ -2,7 +2,22 @@
 
 国内期权持仓监控看板。首版计划统一管理商品、股指以及 ETF 期权和相应对冲持仓，支持手动录入、实时估值、Greeks 与情景分析。
 
-完整产品需求及技术决策参见 [V1 Spec](docs/spec.md)。当前项目处于行情接入验证阶段。
+完整产品需求及技术决策参见 [V1 规格](docs/spec.md)。当前已有白银期权回放看板。
+
+## 启动看板
+
+```bash
+docker compose up --build dashboard
+```
+
+打开 [本机看板](http://127.0.0.1:8000)，设置账户本金并录入上期所回放合约 `ag2701C9700`。看板订阅该期权及标的 `ag2701`，按有效买卖中间价和每手 15 千克的合约乘数计算浮动盈亏。行情来自 SimNow 7×24 回放，页面显示报价时间及已估值笔数。SQLite 数据保存在本机 `data/account.sqlite3`。
+
+在已有 Python 3.11 的环境中可运行确定性接口测试，测试使用可控行情。
+
+```bash
+python -m pip install -r requirements-dashboard.txt httpx==0.28.1
+python -m unittest discover -s tests -v
+```
 
 ## 环境
 

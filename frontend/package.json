@@ -1,0 +1,7 @@
+{
+  "name": "option-trade-dashboard",
+  "private": true,
+  "dependencies": {
+    "vue": "3.5.46"
+  }
+}

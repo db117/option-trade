@@ -225,6 +225,7 @@ __marimo__/
 # Local dashboard and SDK runtime data
 .DS_Store
 /data/
+/frontend/node_modules/
 *.sqlite3-wal
 *.sqlite3-shm
 /.idea/

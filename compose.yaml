@@ -1,4 +1,17 @@
 services:
   market-data:
     platform: linux/amd64
-    build: .
+    build:
+      context: .
+      target: market-data
+  dashboard:
+    platform: linux/amd64
+    build:
+      context: .
+      target: dashboard
+    environment:
+      DASHBOARD_DB: /data/account.sqlite3
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - ./data:/data
