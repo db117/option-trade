@@ -11,6 +11,7 @@ services:
       target: dashboard
     environment:
       DASHBOARD_DB: /data/account.sqlite3
+      DASHBOARD_QUOTE_MODE: ${DASHBOARD_QUOTE_MODE:-latest}
     ports:
       - "127.0.0.1:8000:8000"
     volumes:

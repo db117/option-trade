@@ -24,7 +24,8 @@ h1, h2, p { margin: 0; }
   min-height: 74px;
 }
 h1 { font-size: clamp(20px, 3vw, 27px); letter-spacing: .025em; }
-.feed { display: flex; gap: 12px; align-items: center; font-size: 13px; white-space: nowrap; }
+.feeds { display: flex; flex-wrap: wrap; gap: 8px 20px; }
+.feed { display: flex; gap: 8px; align-items: center; font-size: 13px; white-space: nowrap; }
 .badge { border-radius: 5px; background: #f7dfa0; color: #463500; padding: 5px 9px; font-weight: 650; }
 .feed-status { color: #e1eee6; }
 .feed-status::before {
@@ -80,6 +81,14 @@ td small { display: block; margin-top: 5px; }
 .form button, .form-actions { margin-top: 24px; }
 .form-actions button { margin-top: 0; }
 .position-form { margin: 0; padding: 16px 22px; border-top: 1px solid var(--border); background: #f9fbfa; }
+.contract-picker { flex-basis: 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 18px; }
+.contract-picker fieldset { min-width: 0; margin: 0; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px 12px; }
+.contract-picker legend { padding-inline: 4px; font-size: 14px; font-weight: 650; }
+.picker-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.picker-fields select { width: 100%; }
+.picker-message { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin-top: 6px; }
+.picker-message button { margin: 0; font-size: 12px; }
+.contract-picker > small { grid-column: 1 / -1; }
 label { display: grid; gap: 5px; font-size: 14px; }
 input, select { min-height: 35px; width: 172px; border: 1px solid #a8bdb3; border-radius: 6px; padding: 5px 8px; background: #fff; color: inherit; }
 .error { margin-bottom: 16px; padding: 12px 16px; border: 1px solid #e6b4b3; border-radius: 6px; background: #fff4f3; color: #8a2929; }
@@ -92,4 +101,5 @@ input, select { min-height: 35px; width: 172px; border: 1px solid #a8bdb3; borde
   .overview { grid-template-columns: 1fr; gap: 8px; }
   .card { min-height: 0; padding: 14px 16px; }
   .section-heading, .position-form, .editor { padding-inline: 16px; }
+  .contract-picker { grid-template-columns: 1fr; }
 }

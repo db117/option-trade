@@ -5,12 +5,17 @@ from tempfile import TemporaryDirectory
 from fastapi.testclient import TestClient
 
 from dashboard.app import create_app
+from dashboard.catalog import CatalogUnavailable, ContractCatalog
 from dashboard.market import Quote
 
 
 class Replay:
-    def __init__(self):
+    def __init__(self, quotes=None):
         self.instruments = set()
+        self.quotes = quotes if quotes is not None else {
+            "ag2701C9700": Quote("20261126", "20261127", "18:03:28", 99, 104, 106),
+            "ag2701": Quote("20261126", "20261127", "18:03:28", 11000, 10999, 11001),
+        }
 
     def start(self):
         pass
@@ -22,14 +27,122 @@ class Replay:
         self.instruments = instruments
 
     def snapshot(self):
-        quotes = {
-            "ag2701C9700": Quote("20261126", "20261127", "18:03:28", 99, 104, 106),
-            "ag2701": Quote("20261126", "20261127", "18:03:28", 11000, 10999, 11001),
-        }
-        return "connected", {code: quotes[code] for code in self.instruments}
+        return "connected", {code: self.quotes[code] for code in self.instruments}
 
 
 class DashboardTest(unittest.TestCase):
+    def test_latest_quote_uses_last_trade_if_bid_or_ask_is_missing(self):
+        quotes = {
+            "ag2701C9700": Quote("20261128", "", "02:30:00", 1077, None, 1158),
+            "ag2701": Quote("20261128", "", "02:30:00", 10333, 10310, 10345),
+        }
+        with TemporaryDirectory() as directory:
+            app = create_app(Path(directory) / "account.sqlite3", Replay(quotes), quote_mode="latest")
+            with TestClient(app) as client:
+                response = client.post("/api/positions", json={
+                    "exchange": "SHFE", "instrument": "ag2701C9700",
+                    "side": "long", "quantity": 1, "entry_price": "1000",
+                })
+                self.assertEqual(response.status_code, 201)
+                state = client.get("/api/dashboard").json()
+                self.assertEqual(state["market"]["mode"], "latest")
+                holding = state["positions"][0]
+                self.assertEqual(holding["quote_source"], "新浪财经")
+                self.assertEqual(holding["mark_source"], "last")
+                self.assertEqual(holding["mark"], "1077")
+                self.assertEqual(holding["pnl"], "1155")
+
+    def test_futures_option_groups_by_underlying_contract_month(self):
+        def fetch(endpoint, params):
+            return [{
+                "ExchangeID": "SHFE", "ProductID": "ag_o", "InstrumentID": "ag2701C9800",
+                "InstrumentName": "ag2701C9800", "ProductClass": "2",
+                "DeliveryYear": 2026, "DeliveryMonth": 12, "ExpireDate": "2026-12-25",
+                "UnderlyingInstrID": "ag2701", "VolumeMultiple": 15,
+                "OptionsType": "1", "StrikePrice": 9800,
+            }]
+
+        with TemporaryDirectory() as directory:
+            database = Path(directory) / "account.sqlite3"
+            with TestClient(create_app(database, Replay(), catalog=ContractCatalog(fetch))) as client:
+                response = client.get("/api/contracts?exchange=SHFE&product=ag_o").json()
+                months = {item["instrument"]: item["month"] for item in response["items"]}
+                self.assertEqual(months, {"ag2701C9700": "2027-01", "ag2701C9800": "2027-01"})
+
+    def test_catalog_selection_and_saved_contract_work_without_openctp_after_restart(self):
+        def fetch(endpoint, params):
+            self.assertEqual(endpoint, "instruments")
+            self.assertEqual(params, {"markets": "SSE", "products": "ETF_O"})
+            etf_50 = {
+                "ExchangeID": "SSE", "ProductID": "ETF_O", "InstrumentID": "10011428",
+                "InstrumentName": "50ETF购12月2950 ", "ProductClass": "2",
+                "DeliveryYear": 2026, "DeliveryMonth": 12, "ExpireDate": "2026-12-23",
+                "UnderlyingInstrID": "510050", "VolumeMultiple": 10000,
+                "OptionsType": "1", "StrikePrice": 2.95,
+            }
+            return [
+                etf_50,
+                {**etf_50, "InstrumentID": "10011490", "InstrumentName": "500ETF购12月7500",
+                 "UnderlyingInstrID": "510500", "StrikePrice": 7.5},
+            ]
+
+        def unavailable(endpoint, params):
+            raise CatalogUnavailable
+
+        etf_quotes = {
+            "10011428": Quote("20261127", "20261127", "10:42:00", 0.025, 0.024, 0.026),
+            "510050": Quote("20261127", "20261127", "10:42:00", 2.95, 2.949, 2.951),
+        }
+        with TemporaryDirectory() as directory:
+            database = Path(directory) / "account.sqlite3"
+            with TestClient(create_app(
+                database, Replay(), catalog=ContractCatalog(fetch), etf_market=Replay(etf_quotes),
+            )) as client:
+                self.assertIn("SSE", [item["code"] for item in client.get("/api/contracts/exchanges").json()])
+                products = client.get("/api/contracts/products?exchange=SSE").json()
+                names = {item["code"]: item["name"] for item in products["items"]}
+                self.assertEqual(names["510050"], "上证50ETF期权")
+                self.assertEqual(names["510500"], "中证500ETF期权")
+                self.assertNotIn("ETF_O", names)
+                contracts = client.get("/api/contracts?exchange=SSE&product=510050").json()
+                self.assertEqual([item["instrument"] for item in contracts["items"]], ["10011428"])
+                self.assertEqual(contracts["items"][0]["month"], "2026-12")
+                self.assertEqual(contracts["items"][0]["multiplier"], 10000)
+                contracts = client.get("/api/contracts?exchange=SSE&product=510500").json()
+                self.assertEqual([item["instrument"] for item in contracts["items"]], ["10011490"])
+                position = {"exchange": "SSE", "instrument": "10011428", "side": "long", "quantity": 1, "entry_price": "0.02"}
+                response = client.post("/api/positions", json=position)
+                self.assertEqual(response.status_code, 201)
+                position_id = response.json()["id"]
+                response = client.post("/api/positions", json={
+                    "exchange": "SHFE", "instrument": "ag2701C9700",
+                    "side": "long", "quantity": 1, "entry_price": "100",
+                })
+                self.assertEqual(response.status_code, 201)
+                with client.websocket_connect("/ws") as stream:
+                    snapshot = stream.receive_json()
+                    self.assertEqual(
+                        [item["source"] for item in snapshot["market"]["feeds"]], ["SimNow", "OpenCTP TTS"],
+                    )
+                    self.assertEqual(snapshot["summary"]["pnl"], "125")
+                    self.assertEqual([row["quote_source"] for row in snapshot["positions"]], ["OpenCTP TTS", "SimNow"])
+
+            with TestClient(create_app(
+                database, Replay(), catalog=ContractCatalog(unavailable), etf_market=Replay(etf_quotes),
+            )) as client:
+                restored = client.get("/api/dashboard").json()["positions"][0]
+                self.assertEqual((restored["product"], restored["month"]), ("510050", "2026-12"))
+                self.assertEqual(restored["underlying_quote"]["last"], 2.95)
+                self.assertEqual(restored["mark"], "0.025")
+                self.assertEqual(restored["pnl"], "50")
+                fixed = client.get("/api/contracts/products?exchange=SZSE").json()["items"]
+                self.assertIn({"code": "159922", "name": "中证500ETF期权"}, fixed)
+                contracts = client.get("/api/contracts?exchange=SSE&product=510050").json()
+                self.assertTrue(contracts["unavailable"])
+                self.assertEqual(contracts["items"][0]["instrument"], "10011428")
+                position["quantity"] = 2
+                self.assertEqual(client.put(f"/api/positions/{position_id}", json=position).status_code, 204)
+
     def test_invalid_contract_and_missing_quote(self):
         class NoQuoteReplay(Replay):
             def snapshot(self):

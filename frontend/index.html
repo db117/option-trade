@@ -10,9 +10,11 @@
     <div id="dashboard" v-cloak>
       <header class="topbar">
         <h1>期权持仓看板</h1>
-        <div class="feed">
-          <span class="badge">{{ state?.market.source ?? 'SimNow' }} 回放</span>
-          <span class="feed-status" :data-connected="connected && state?.market.status === 'connected'">{{ connectionLabel }}</span>
+        <div class="feeds" aria-label="行情连接">
+          <div v-for="feed in state?.market.feeds" :key="feed.market" class="feed">
+            <span class="badge">{{ feed.mode === 'replay' ? feed.source + ' 回放' : feed.market + ' · 最新快照' }}</span>
+            <span class="feed-status" :data-connected="connected && feed.status === 'connected'">{{ connectionLabel(feed) }}</span>
+          </div>
         </div>
       </header>
 
@@ -51,19 +53,66 @@
             <button class="primary" :disabled="!state || saving" @click="editPosition()">录入持仓</button>
           </div>
           <form v-if="positionInput" class="form position-form" @submit.prevent="savePosition">
-            <label>合约代码
-              <input v-model.trim="positionInput.instrument" required aria-describedby="supported-contract">
-              <small id="supported-contract">上期所回放合约 {{ state.contract.instrument }}</small>
-            </label>
+            <div class="contract-picker">
+              <fieldset :disabled="saving">
+                <legend>交易所与品种</legend>
+                <div class="picker-fields">
+                  <label>交易所
+                    <select v-model="positionInput.exchange" required @change="exchangeChanged">
+                      <option disabled value="">请选择交易所</option>
+                      <option v-for="exchange in exchanges" :key="exchange.code" :value="exchange.code">{{ exchange.name }}（{{ exchange.code }}）</option>
+                    </select>
+                  </label>
+                  <label>品种
+                    <select v-model="positionInput.product" required :disabled="!positionInput.exchange || productsLoading" @change="productChanged">
+                      <option disabled value="">{{ productsLoading ? '正在加载…' : '请选择品种' }}</option>
+                      <option v-for="product in products" :key="product.code" :value="product.code">{{ product.name }}（{{ product.code }}）</option>
+                    </select>
+                  </label>
+                </div>
+                <div v-if="productMessage" class="picker-message" role="status">
+                  <small>{{ productMessage }}</small>
+                  <button type="button" class="text-button" @click="loadProducts(positionInput)">重新加载品种</button>
+                </div>
+              </fieldset>
+              <fieldset :disabled="saving">
+                <legend>月份与合约</legend>
+                <div class="picker-fields">
+                  <label>合约月份
+                    <select v-model="positionInput.month" required :disabled="!positionInput.product || contractsLoading" @change="positionInput.instrument = ''">
+                      <option disabled value="">{{ contractsLoading ? '正在加载…' : '请选择月份' }}</option>
+                      <option v-for="month in months" :key="month" :value="month">{{ month }}</option>
+                    </select>
+                  </label>
+                  <label>合约
+                    <select v-model="positionInput.instrument" required :disabled="!positionInput.month || contractsLoading">
+                      <option disabled value="">请选择合约</option>
+                      <option v-for="contract in listedContracts" :key="contract.instrument" :value="contract.instrument">
+                        {{ contract.instrument }}{{ contract.name === contract.instrument ? '' : ' · ' + contract.name }}
+                      </option>
+                    </select>
+                  </label>
+                </div>
+                <div v-if="contractMessage" class="picker-message" role="status">
+                  <small>{{ contractMessage }}</small>
+                  <button type="button" class="text-button" @click="loadContracts(positionInput)">重新加载合约</button>
+                </div>
+              </fieldset>
+              <small v-if="selectedContract">
+                <span v-if="selectedContract.expiry">最后交易日 {{ selectedContract.expiry }}</span>
+                <span v-if="selectedContract.underlying"> · 标的 {{ selectedContract.underlying }}</span>
+                · 合约乘数 {{ selectedContract.multiplier }}
+              </small>
+            </div>
             <label>方向
               <select v-model="positionInput.side">
                 <option value="long">买入</option><option value="short">卖出</option>
               </select>
             </label>
             <label>数量（手）<input v-model="positionInput.quantity" required type="number" min="1" step="1"></label>
-            <label>开仓均价（元/千克）<input v-model="positionInput.entry_price" required type="number" min="0" step="0.0001"></label>
+            <label>开仓均价<input v-model="positionInput.entry_price" required type="number" min="0" step="0.0001"></label>
             <div class="form-actions">
-              <button class="primary" :disabled="saving">保存持仓</button>
+              <button class="primary" :disabled="saving || !selectedContract">保存持仓</button>
               <button type="button" :disabled="saving" @click="positionInput = null">取消</button>
             </div>
           </form>
@@ -76,13 +125,13 @@
               </tr></thead>
               <tbody>
                 <tr v-for="position in state.positions" :key="position.id">
-                  <td><b>{{ position.instrument }}</b><small>{{ position.underlying }} · {{ quoteNumber(position.underlying_quote?.last) }} 元/千克</small></td>
-                  <td>{{ position.side === 'long' ? '买入' : '卖出' }} · {{ position.quantity }} 手<small>{{ position.multiplier }} 千克/手</small></td>
+                  <td><b>{{ position.instrument }}</b><small>{{ position.exchange }}<template v-if="position.underlying"> · {{ position.underlying }}<template v-if="position.underlying_quote?.last != null"> · {{ quoteNumber(position.underlying_quote.last) }}</template></template></small></td>
+                  <td>{{ position.side === 'long' ? '买入' : '卖出' }} · {{ position.quantity }} 手<small>乘数 {{ position.multiplier }}</small></td>
                   <td>{{ quoteNumber(position.entry_price) }}</td>
                   <td>{{ quoteNumber(position.quote?.bid) }} / {{ quoteNumber(position.quote?.ask) }}<small>最新成交 {{ quoteNumber(position.quote?.last) }}</small></td>
-                  <td>{{ quoteNumber(position.mark) }}<small>{{ position.mark_source === 'mid' ? '买卖中间价' : '待估值' }}</small></td>
+                  <td>{{ quoteNumber(position.mark) }}<small>{{ position.mark_source === 'mid' ? '买卖中间价' : position.mark_source === 'last' ? '最新成交价' : position.replay_supported ? '待估值' : '该市场行情未接入' }}</small></td>
                   <td :class="pnlClass(position.pnl)"><b>{{ money(position.pnl) }}</b></td>
-                  <td>{{ quoteDate(position.quote) }}<small v-if="position.quote?.trading_day">交易日 {{ displayDay(position.quote.trading_day) }}</small></td>
+                  <td>{{ quoteDate(position.quote) }}<small v-if="position.quote?.trading_day && position.quote.trading_day !== position.quote.action_day">交易日 {{ displayDay(position.quote.trading_day) }}</small><small v-if="position.quote_source">{{ position.quote_source }} {{ position.quote_mode === 'replay' ? '回放' : '快照' }}</small></td>
                   <td><div class="row-actions">
                     <button class="text-button" :disabled="saving" @click="editPosition(position)">编辑</button>
                     <button class="text-button" :disabled="saving" @click="removePosition(position)">移除</button>

@@ -1,0 +1,163 @@
+import logging
+import re
+from datetime import datetime
+from threading import Condition, Thread
+from urllib.parse import quote
+from urllib.request import Request, urlopen
+from zoneinfo import ZoneInfo
+
+from dashboard.market import Quote, valid_price
+
+
+logger = logging.getLogger(__name__)
+CHINA = ZoneInfo("Asia/Shanghai")
+QUOTE_LINE = re.compile(r'var hq_str_([A-Za-z0-9_]+)="([^"]*)";')
+FUTURES_SYMBOL = re.compile(r"([A-Za-z]+)([0-9]{3,4})(?:-?([CPcp])-?([0-9]+))?")
+
+
+def sina_symbol(code, securities):
+    if re.fullmatch(r"[0-9]{8}", code) and securities:
+        return f"CON_OP_{code}"
+    if re.fullmatch(r"[0-9]{6}", code):
+        prefix = "sz" if code.startswith(("15", "159", "399")) else "sh"
+        return prefix + code
+    match = FUTURES_SYMBOL.fullmatch(code)
+    if not match or securities:
+        return None
+    product, month, side, strike = match.groups()
+    if len(month) == 3:
+        # 郑商所代码只有一位年份。新浪代码需要两位，按离当前年份最近的十年补齐。
+        year = datetime.now(CHINA).year
+        matching_year = year - year % 10 + int(month[0])
+        nearest_year = min((matching_year - 10, matching_year, matching_year + 10),
+                           key=lambda candidate: abs(candidate - year))
+        month = f"{nearest_year % 100:02d}{month[1:]}"
+    if side:
+        return f"P_OP_{product.lower()}{month}{side.upper()}{strike}"
+    return f"nf_{product.upper()}{month}"
+
+
+def price(raw):
+    try:
+        return valid_price(float(raw))
+    except ValueError:
+        return None
+
+
+def parse_quote(symbol, fields):
+    # 新浪的证券、期权、金融期货和商品期货各有自己的字段顺序。
+    is_option = symbol.startswith(("CON_OP_", "P_OP_"))
+    try:
+        if is_option:
+            stamp = datetime.fromisoformat(fields[32])
+            day, time = stamp.strftime("%Y%m%d"), stamp.strftime("%H:%M:%S")
+            last, bid, ask = map(price, (fields[2], fields[1], fields[3]))
+            # The provider reports date-only snapshots as midnight for stock options.
+            if symbol.startswith("CON_OP_") and time == "00:00:00":
+                time = ""
+        elif symbol.startswith(("sh", "sz")):
+            day, time = fields[30].replace("-", ""), fields[31]
+            last, bid, ask = map(price, (fields[3], fields[6], fields[7]))
+        elif len(fields) >= 38 and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", fields[36]):
+            day, time = fields[36].replace("-", ""), fields[37]
+            last, bid, ask = map(price, (fields[3], fields[16], fields[26]))
+        else:
+            day, clock = fields[17].replace("-", ""), fields[1]
+            time = f"{clock[:2]}:{clock[2:4]}:{clock[4:6]}"
+            last, bid, ask = map(price, (fields[8], fields[6], fields[7]))
+        datetime.strptime(day, "%Y%m%d")
+        if time:
+            datetime.strptime(time, "%H:%M:%S")
+    except (IndexError, ValueError):
+        return None
+    if last is None and bid is None and ask is None:
+        return None
+    trading_day = day if symbol.startswith(("CON_OP_", "sh", "sz")) else ""
+    return Quote(day, trading_day, time, last, bid, ask)
+
+
+def fetch_sina(symbols):
+    request = Request(
+        "https://hq.sinajs.cn/list=" + quote(",".join(symbols), safe=",_"),
+        headers={"Referer": "https://finance.sina.com.cn/", "Cache-Control": "no-cache"},
+    )
+    with urlopen(request, timeout=5) as response:
+        payload = response.read().decode("gb18030", errors="replace")
+    if not QUOTE_LINE.search(payload):
+        raise OSError("Unexpected Sina quote response")
+    return {
+        symbol: parsed
+        for symbol, values in QUOTE_LINE.findall(payload)
+        if (parsed := parse_quote(symbol, values.split(","))) is not None
+    }
+
+
+def at_least_as_recent(incoming, previous):
+    if incoming.action_day != previous.action_day:
+        return incoming.action_day > previous.action_day
+    return not incoming.time or not previous.time or incoming.time >= previous.time
+
+
+class SinaSnapshots:
+    def __init__(self, *, securities=False, fetch=fetch_sina, interval=5):
+        self._securities = securities
+        self._fetch = fetch
+        self._interval = interval
+        self._changed = Condition()
+        self._codes = set()
+        self._quotes = {}
+        self._status = "idle"
+        self._closed = False
+        self._worker = Thread(target=self._run, name="sina-snapshots", daemon=True)
+
+    def start(self):
+        self._worker.start()
+
+    def close(self):
+        with self._changed:
+            self._closed = True
+            self._changed.notify()
+        self._worker.join()
+
+    def subscribe(self, instruments):
+        with self._changed:
+            if instruments == self._codes:
+                return
+            self._codes = set(instruments)
+            self._quotes = {code: tick for code, tick in self._quotes.items() if code in instruments}
+            self._status = "connecting" if instruments else "idle"
+            self._changed.notify()
+
+    def snapshot(self):
+        with self._changed:
+            return self._status, self._quotes.copy()
+
+    def _run(self):
+        while True:
+            with self._changed:
+                self._changed.wait_for(lambda: self._closed or self._codes)
+                if self._closed:
+                    return
+                requested = self._codes.copy()
+            symbols = {code: sina_symbol(code, self._securities) for code in requested}
+            provider_symbols = sorted({symbol for symbol in symbols.values() if symbol})
+            quotes = {}
+            failed = False
+            for offset in range(0, len(provider_symbols), 40):
+                try:
+                    quotes.update(self._fetch(provider_symbols[offset:offset + 40]))
+                except OSError as error:
+                    failed = True
+                    logger.debug("Sina snapshot request failed: %s", error)
+            with self._changed:
+                if self._closed:
+                    return
+                # 请求期间持仓可能已变化。只更新仍需订阅的代码，避免旧报价覆盖较新的快照。
+                for code in requested & self._codes:
+                    incoming = quotes.get(symbols[code])
+                    previous = self._quotes.get(code)
+                    if incoming and (previous is None or at_least_as_recent(incoming, previous)):
+                        self._quotes[code] = incoming
+                if requested == self._codes:
+                    self._status = "error" if failed else "connected" if quotes else "no_quotes"
+                    self._changed.wait(self._interval)
