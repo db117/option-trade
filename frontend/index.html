@@ -114,6 +114,9 @@
               <small v-if="selectedContract">
                 <span v-if="selectedContract.expiry">最后交易日 {{ selectedContract.expiry }}</span>
                 <span v-if="selectedContract.underlying"> · 标的 {{ selectedContract.underlying }}</span>
+                  <span v-if="selectedContract.option_type && selectedContract.strike != null"> · 行权价 {{
+                          quoteNumber(selectedContract.strike)
+                      }}</span>
                 · 合约乘数 {{ selectedContract.multiplier }}
               </small>
             </div>
@@ -134,16 +137,38 @@
               <thead><tr>
                 <th scope="col">合约 / 标的</th><th scope="col">方向 / 数量</th><th scope="col">开仓均价</th>
                 <th scope="col">买一 / 卖一</th><th scope="col">估值价</th><th scope="col">浮动盈亏</th>
+                  <th scope="col" title="行情源提供的合约值，按其原始单位显示">希腊字母（合约值）</th>
                 <th scope="col">报价时间</th><th scope="col"><span class="sr-only">操作</span></th>
               </tr></thead>
               <tbody>
                 <tr v-for="position in state.positions" :key="position.id">
-                  <td><b>{{ position.instrument }}</b><small>{{ position.exchange }}<template v-if="position.underlying"> · {{ position.underlying }}<template v-if="position.underlying_quote?.last != null"> · {{ quoteNumber(position.underlying_quote.last) }}</template></template></small></td>
+                    <td>
+                        <b>{{ position.instrument }}</b>
+                        <small>{{ position.exchange }}
+                            <template v-if="position.underlying"> · {{ position.underlying }}
+                                <template v-if="position.underlying_quote?.last != null"> ·
+                                    {{ quoteNumber(position.underlying_quote.last) }}
+                                </template>
+                            </template>
+                        </small>
+                        <small v-if="position.option_type && position.strike != null">行权价
+                            {{ quoteNumber(position.strike) }}</small>
+                    </td>
                   <td>{{ position.side === 'long' ? '买入' : '卖出' }} · {{ position.quantity }} 手<small>乘数 {{ position.multiplier }}</small></td>
                   <td>{{ quoteNumber(position.entry_price) }}</td>
                   <td>{{ quoteNumber(position.quote?.bid) }} / {{ quoteNumber(position.quote?.ask) }}<small>最新成交 {{ quoteNumber(position.quote?.last) }}</small></td>
                   <td>{{ quoteNumber(position.mark) }}<small>{{ position.mark_source === 'mid' ? '买卖中间价' : position.mark_source === 'last' ? '最新成交价' : position.replay_supported ? '待估值' : '该市场行情未接入' }}</small></td>
                   <td :class="pnlClass(position.pnl)"><b>{{ money(position.pnl) }}</b></td>
+                    <td>
+                        <dl v-if="position.option_type && greekFields.some(field => position.quote?.[field.key] != null)"
+                            class="greeks">
+                            <div v-for="field in greekFields" :key="field.key">
+                                <dt>{{ field.label }}</dt>
+                                <dd>{{ quoteNumber(position.quote[field.key]) }}</dd>
+                            </div>
+                        </dl>
+                        <span v-else>—</span>
+                    </td>
                   <td>{{ quoteDate(position.quote) }}<small v-if="position.quote?.trading_day && position.quote.trading_day !== position.quote.action_day">交易日 {{ displayDay(position.quote.trading_day) }}</small><small v-if="position.quote_source">{{ position.quote_source }} {{ position.quote_mode === 'replay' ? '回放' : '快照' }}</small></td>
                   <td><div class="row-actions">
                     <button class="text-button" :disabled="saving" @click="editPosition(position)">编辑</button>

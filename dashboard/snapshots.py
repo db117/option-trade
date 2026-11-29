@@ -78,18 +78,30 @@ def parse_quote(symbol, fields):
     return Quote(day, trading_day, time, last, bid, ask)
 
 
-def sina_etf_delta(fields, last):
+def finite_number(raw):
     try:
-        delta = float(fields[5])
-        volatility = float(fields[9])
+        value = float(raw)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
+
+
+def sina_etf_greeks(fields, last):
+    try:
+        volatility = price(fields[9])
         greeks_last = price(fields[14])
-    except (IndexError, ValueError):
-        return None
-    # Greeks 没有独立时间戳。同批的最新价一致且波动率有效时才采用 Delta。
-    if (last is None or greeks_last != last or not math.isfinite(volatility)
-            or volatility <= 0 or not -1 <= delta <= 1):
-        return None
-    return delta
+    except IndexError:
+        return {}
+    # Greeks 没有独立时间戳，只采用同批最新价一致且隐含波动率有效的记录。
+    if last is None or greeks_last != last or volatility is None:
+        return {}
+    delta, gamma, theta, vega = map(finite_number, fields[5:9])
+    return {
+        "delta": delta if delta is not None and -1 <= delta <= 1 else None,
+        "gamma": gamma,
+        "theta": theta,
+        "vega": vega,
+    }
 
 
 def fetch_sina(symbols):
@@ -109,7 +121,7 @@ def fetch_sina(symbols):
         parsed = parse_quote(symbol, records.get(symbol, []))
         if parsed is not None:
             if symbol in greeks:
-                parsed = replace(parsed, delta=sina_etf_delta(records.get(greeks[symbol], []), parsed.last))
+                parsed = replace(parsed, **sina_etf_greeks(records.get(greeks[symbol], []), parsed.last))
             quotes[symbol] = parsed
     return quotes
 

@@ -19,6 +19,9 @@ class Quote:
     bid: float | None
     ask: float | None
     delta: float | None = None
+    gamma: float | None = None
+    theta: float | None = None
+    vega: float | None = None
 
 
 def valid_price(value):

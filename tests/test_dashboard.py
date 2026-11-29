@@ -112,7 +112,10 @@ class DashboardTest(unittest.TestCase):
             raise CatalogUnavailable
 
         etf_quotes = {
-            "10011428": Quote("20261127", "20261127", "10:42:00", 0.025, 0.024, 0.026, delta=0.5),
+            "10011428": Quote(
+                "20261127", "20261127", "10:42:00", 0.025, 0.024, 0.026,
+                delta=0.5, gamma=1.2, theta=-0.05, vega=0.18,
+            ),
             "510050": Quote("20261127", "20261127", "10:42:00", 2.95, 2.949, 2.951),
         }
         with TemporaryDirectory() as directory:
@@ -158,6 +161,11 @@ class DashboardTest(unittest.TestCase):
                 restored = client.get("/api/dashboard").json()["positions"][0]
                 self.assertEqual((restored["product"], restored["month"]), ("510050", "2026-12"))
                 self.assertEqual(restored["underlying_quote"]["last"], 2.95)
+                self.assertEqual(
+                    {key: restored["quote"][key] for key in ("delta", "gamma", "theta", "vega")},
+                    {"delta": 0.5, "gamma": 1.2, "theta": -0.05, "vega": 0.18},
+                )
+                self.assertEqual(restored["strike"], 2.95)
                 self.assertEqual(restored["mark"], "0.025")
                 self.assertEqual(restored["pnl"], "50")
                 fixed = client.get("/api/contracts/products?exchange=SZSE").json()["items"]
@@ -204,6 +212,7 @@ class DashboardTest(unittest.TestCase):
                     holding = snapshot["positions"][0]
                     self.assertEqual(holding["mark"], "105")
                     self.assertEqual(holding["underlying_quote"]["last"], 11000)
+                    self.assertEqual(holding["strike"], 9700)
                     self.assertEqual(holding["quote"]["time"], "18:03:28")
                     position["side"] = "short"
                     self.assertEqual(client.put(f"/api/positions/{position_id}", json=position).status_code, 204)

@@ -80,6 +80,28 @@ td:first-child, th:first-child { padding-left: 22px; }
 td:last-child, th:last-child { padding-right: 22px; }
 tbody tr + tr { border-top: 1px solid var(--border); }
 td small { display: block; margin-top: 5px; }
+
+.greeks {
+  display: grid;
+  grid-template-columns: repeat(2, max-content);
+  gap: 5px 12px;
+  margin: 0;
+}
+
+.greeks div {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+}
+
+.greeks dt {
+  color: var(--quiet);
+  font-size: 12px;
+}
+
+.greeks dd {
+  margin: 0;
+}
 .row-actions, .form-actions { display: flex; gap: 12px; }
 .empty { padding: 38px 22px 44px; color: var(--quiet); text-align: center; border-top: 1px solid var(--border); }
 .form { display: flex; align-items: start; flex-wrap: wrap; gap: 12px; margin-top: 16px; }

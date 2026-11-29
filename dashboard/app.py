@@ -157,7 +157,7 @@ def create_app(database_path, market, static_path=None, catalog=None, *, etf_mar
             capital_row = database.execute("SELECT capital FROM account WHERE id = 1").fetchone()
             positions = database.execute("""
                 SELECT p.*, c.product, c.name, c.month, c.expiry, c.underlying, c.multiplier,
-                       c.option_type
+                       c.option_type, c.strike
                 FROM positions AS p JOIN contracts AS c USING (exchange, instrument)
                 ORDER BY p.id
             """).fetchall()
