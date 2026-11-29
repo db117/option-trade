@@ -1,7 +1,7 @@
 import asyncio
 import os
 import sqlite3
-from contextlib import ExitStack, asynccontextmanager, closing, contextmanager
+from contextlib import asynccontextmanager, closing, contextmanager
 from dataclasses import asdict
 from decimal import Decimal
 from pathlib import Path as FilePath
@@ -18,6 +18,7 @@ from dashboard.catalog import (
     ETF_OPTION_PRODUCT, EXCHANGES, SECURITIES_EXCHANGES, SILVER_REPLAY, Contract, ContractCatalog, fetch_public,
 )
 from dashboard.market import CtpReplay
+from dashboard.market_routing import ETF_SOURCE, FUTURES_SOURCE, MarketRouter, PositionInstruments
 from dashboard.products import PRODUCTS
 from dashboard.snapshots import SinaSnapshots
 from dashboard.valuation import PositionForValuation, value_account
@@ -25,9 +26,6 @@ from dashboard.valuation import PositionForValuation, value_account
 
 PositionID = Annotated[int, Path(gt=0, le=2**63 - 1)]
 Symbol = Annotated[str, Query(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9_+-]+$")]
-FUTURES_SOURCE = "SimNow"
-ETF_SOURCE = "OpenCTP TTS"
-SNAPSHOT_SOURCE = "新浪财经"
 
 
 class CapitalInput(BaseModel):
@@ -76,36 +74,22 @@ def picker_product(row):
     return row["underlying"] if row["product"] == ETF_OPTION_PRODUCT else row["product"]
 
 
+def position_instruments(row):
+    return PositionInstruments(row["exchange"], row["instrument"], row["underlying"])
+
+
 def create_app(database_path, market, static_path=None, catalog=None, *, etf_market=None, quote_mode="replay"):
     if catalog is None:
         catalog = ContractCatalog()
-    feeds = {FUTURES_SOURCE: market}
-    if etf_market is not None:
-        feeds[ETF_SOURCE] = etf_market
-
-    def quote_source(source):
-        return SNAPSHOT_SOURCE if quote_mode == "latest" else source
+    market_router = MarketRouter(market, etf=etf_market, mode=quote_mode)
 
     def update_subscriptions():
-        # 每次从当前持仓重算订阅集合。同一合约或标的被多笔持仓共用时只订阅一次。
         with connection(database_path) as database:
             holdings = database.execute("""
                 SELECT DISTINCT p.exchange, p.instrument, c.underlying
                 FROM positions AS p JOIN contracts AS c USING (exchange, instrument)
             """).fetchall()
-        instruments = {source: set() for source in feeds}
-        for holding in holdings:
-            is_etf = holding["exchange"] in SECURITIES_EXCHANGES
-            source = ETF_SOURCE if is_etf else FUTURES_SOURCE
-            if source not in instruments:
-                continue
-            instruments[source].add(holding["instrument"])
-            underlying = holding["underlying"]
-            # 期货回放前置无法提供数字代码的指数现货行情。
-            if underlying and (is_etf or not underlying.isdecimal() or quote_mode == "latest"):
-                instruments[source].add(underlying)
-        for source, feed in feeds.items():
-            feed.subscribe(instruments[source])
+        market_router.replace_subscriptions(position_instruments(holding) for holding in holdings)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -132,10 +116,7 @@ def create_app(database_path, market, static_path=None, catalog=None, *, etf_mar
             ).fetchone():
                 save_contract(database, SILVER_REPLAY)
         update_subscriptions()
-        with ExitStack() as shutdown:
-            for feed in feeds.values():
-                feed.start()
-                shutdown.callback(feed.close)
+        with market_router.running():
             yield
 
     app = FastAPI(lifespan=lifespan)
@@ -152,14 +133,12 @@ def create_app(database_path, market, static_path=None, catalog=None, *, etf_mar
                 ORDER BY p.id
             """).fetchall()
         capital = capital_row["capital"] if capital_row else None
-        snapshots = {source: feed.snapshot() for source, feed in feeds.items()}
+        market_snapshot = market_router.snapshot(position_instruments(position) for position in positions)
         rows = []
         valuation_positions = []
-        for position in positions:
-            source = ETF_SOURCE if position["exchange"] in SECURITIES_EXCHANGES else FUTURES_SOURCE
-            _, quotes = snapshots.get(source, (None, {}))
-            quote = quotes.get(position["instrument"])
-            underlying_quote = quotes.get(position["underlying"])
+        for position, quotes in zip(positions, market_snapshot.positions, strict=True):
+            quote = quotes.quote
+            underlying_quote = quotes.underlying_quote
             valuation_positions.append(PositionForValuation(
                 side=position["side"],
                 quantity=position["quantity"],
@@ -172,8 +151,8 @@ def create_app(database_path, market, static_path=None, catalog=None, *, etf_mar
             rows.append({
                 **dict(position),
                 "product": picker_product(position),
-                "replay_supported": source in snapshots,
-                "quote_source": quote_source(source) if source in snapshots else None,
+                "replay_supported": quotes.source is not None,
+                "quote_source": quotes.source,
                 "quote_mode": quote_mode,
                 "quote": asdict(quote) if quote else None,
                 "underlying_quote": asdict(underlying_quote) if underlying_quote else None,
@@ -187,18 +166,10 @@ def create_app(database_path, market, static_path=None, catalog=None, *, etf_mar
             "contract": asdict(SILVER_REPLAY),
             "capital": capital,
             "market": {
-                "source": quote_source(FUTURES_SOURCE),
-                "mode": quote_mode,
-                "status": snapshots[FUTURES_SOURCE][0],
-                "feeds": [
-                    {
-                        "source": quote_source(source),
-                        "market": "ETF 期权" if source == ETF_SOURCE else "期货／股指",
-                        "mode": quote_mode,
-                        "status": snapshot[0],
-                    }
-                    for source, snapshot in snapshots.items()
-                ],
+                "source": market_snapshot.primary.source,
+                "mode": market_snapshot.primary.mode,
+                "status": market_snapshot.primary.status,
+                "feeds": [asdict(feed) for feed in market_snapshot.feeds],
             },
             "summary": {
                 "pnl": amount(valuation.pnl),

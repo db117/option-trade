@@ -124,6 +124,38 @@ class DashboardTest(unittest.TestCase):
                 months = {item["instrument"]: item["month"] for item in response["items"]}
                 self.assertEqual(months, {"ag2701C9700": "2027-01", "ag2701C9800": "2027-01"})
 
+    def test_index_underlying_quote_is_available_only_in_latest_mode(self):
+        def fetch(endpoint, params):
+            return [{
+                "ExchangeID": "CFFEX", "ProductID": "IO", "InstrumentID": "IO2612-C-3900",
+                "InstrumentName": "IO2612-C-3900", "ProductClass": "2",
+                "DeliveryYear": 2026, "DeliveryMonth": 12, "ExpireDate": "2026-12-18",
+                "UnderlyingInstrID": "000300", "VolumeMultiple": 100, "OptionsType": "1", "StrikePrice": 3900,
+            }]
+
+        quotes = {
+            "IO2612-C-3900": Quote("20261127", "20261127", "15:00:00", 100, 99, 101),
+            "000300": Quote("20261127", "20261127", "15:00:00", 4000, None, None),
+        }
+        for mode, source, underlying_last in (("replay", "SimNow", None), ("latest", "新浪财经", 4000)):
+            with self.subTest(mode=mode), TemporaryDirectory() as directory:
+                app = create_app(Path(directory) / "account.sqlite3", Replay(quotes),
+                                 catalog=ContractCatalog(fetch), quote_mode=mode)
+                with TestClient(app) as client:
+                    self.assertEqual(client.post("/api/positions", json={
+                        "exchange": "CFFEX", "instrument": "IO2612-C-3900",
+                        "side": "long", "quantity": 1, "entry_price": "90",
+                    }).status_code, 201)
+                    state = client.get("/api/dashboard").json()
+                    self.assertEqual(state["market"]["feeds"], [{
+                        "source": source, "market": "期货／股指", "mode": mode, "status": "connected",
+                    }])
+                    holding = state["positions"][0]
+                    self.assertEqual(holding["quote_source"], source)
+                    self.assertEqual(holding["quote"]["last"], 100)
+                    underlying = holding["underlying_quote"]
+                    self.assertEqual(underlying["last"] if underlying else None, underlying_last)
+
     def test_catalog_selection_and_saved_contract_work_without_openctp_after_restart(self):
         def fetch(endpoint, params):
             self.assertEqual(endpoint, "instruments")
