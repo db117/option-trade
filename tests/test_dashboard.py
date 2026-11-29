@@ -74,6 +74,39 @@ class DashboardTest(unittest.TestCase):
                 self.assertEqual(holding["mark"], "1077")
                 self.assertEqual(holding["pnl"], "1155")
 
+    def test_partial_replay_valuation_tracks_pnl_and_exposure_coverage_separately(self):
+        def fetch(endpoint, params):
+            return [{
+                "ExchangeID": "SHFE", "ProductID": "ag", "InstrumentID": "ag2701",
+                "InstrumentName": "ag2701", "ProductClass": "1",
+                "DeliveryYear": 2027, "DeliveryMonth": 1, "ExpireDate": "2027-01-15",
+                "VolumeMultiple": 15, "OptionsType": "", "StrikePrice": None,
+            }]
+
+        quotes = {
+            "ag2701C9700": Quote("20261127", "20261127", "15:00:00", 107, None, 108, delta=0.5),
+            "ag2701": Quote("20261127", "20261127", "15:00:00", 11000, 10999, 11001),
+        }
+        with TemporaryDirectory() as directory:
+            app = create_app(Path(directory) / "account.sqlite3", Replay(quotes), catalog=ContractCatalog(fetch))
+            with TestClient(app) as client:
+                self.assertEqual(client.put("/api/capital", json={"capital": "10000"}).status_code, 204)
+                option = {"exchange": "SHFE", "instrument": "ag2701C9700",
+                          "side": "long", "quantity": 1, "entry_price": "100"}
+                self.assertEqual(client.post("/api/positions", json=option).status_code, 201)
+                self.assertEqual(client.post("/api/positions", json={
+                    **option, "instrument": "ag2701", "side": "short", "entry_price": "11001",
+                }).status_code, 201)
+
+                state = client.get("/api/dashboard").json()
+                self.assertEqual([row["mark_source"] for row in state["positions"]], [None, "mid"])
+                self.assertEqual([row["pnl"] for row in state["positions"]], [None, "15"])
+                self.assertEqual(state["summary"], {
+                    "pnl": "15", "return_rate": "0.0015", "count": 2, "valued_count": 1,
+                    "estimated_equity": None, "gross_exposure": "247500", "gross_leverage": None,
+                    "leverage_covered_count": 2,
+                })
+
     def test_futures_option_groups_by_underlying_contract_month(self):
         def fetch(endpoint, params):
             return [{

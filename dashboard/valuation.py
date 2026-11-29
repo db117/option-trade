@@ -1,0 +1,104 @@
+from collections.abc import Iterable
+from dataclasses import dataclass
+from decimal import Decimal
+from typing import Literal
+
+from dashboard.market import Quote
+
+
+@dataclass(frozen=True)
+class PositionForValuation:
+    side: Literal["long", "short"]
+    quantity: int
+    multiplier: int
+    entry_price: Decimal
+    is_option: bool
+    quote: Quote | None
+    underlying_quote: Quote | None
+
+
+@dataclass(frozen=True)
+class PositionValuation:
+    mark: Decimal | None
+    mark_source: Literal["mid", "last"] | None
+    pnl: Decimal | None
+
+
+@dataclass(frozen=True)
+class AccountValuation:
+    positions: list[PositionValuation]
+    pnl: Decimal | None
+    return_rate: Decimal | None
+    valued_count: int
+    estimated_equity: Decimal | None
+    gross_exposure: Decimal | None
+    gross_leverage: Decimal | None
+    leverage_covered_count: int
+
+
+def _mark(quote: Quote | None, quote_mode: str) -> tuple[Decimal | None, Literal["mid", "last"] | None]:
+    if quote is None:
+        return None, None
+    if quote.bid is not None and quote.ask is not None and quote.bid <= quote.ask:
+        return (Decimal(str(quote.bid)) + Decimal(str(quote.ask))) / 2, "mid"
+    if quote_mode == "latest" and quote.last is not None:
+        return Decimal(str(quote.last)), "last"
+    return None, None
+
+
+def _gross_position_exposure(
+    position: PositionForValuation, mark: Decimal | None, units: int,
+) -> Decimal | None:
+    if not position.is_option:
+        return abs(mark * units) if mark is not None else None
+    quote = position.quote
+    underlying = position.underlying_quote
+    if (quote is None or quote.delta is None or underlying is None or underlying.last is None
+            or quote.action_day != underlying.action_day):
+        return None
+    # 总敞口按持仓取绝对值后汇总，多空仓位不抵消。
+    return abs(Decimal(str(quote.delta)) * Decimal(str(underlying.last)) * units)
+
+
+def value_account(
+    capital: Decimal | None, positions: Iterable[PositionForValuation], *, quote_mode: str,
+) -> AccountValuation:
+    """返回账户汇总及与输入顺序一致的逐笔估值。"""
+    valued_positions = []
+    pnl_values = []
+    exposures = []
+    for position in positions:
+        mark, mark_source = _mark(position.quote, quote_mode)
+        units = position.quantity * position.multiplier
+        pnl = None
+        if mark is not None:
+            direction = 1 if position.side == "long" else -1
+            pnl = direction * units * (mark - position.entry_price)
+            pnl_values.append(pnl)
+        valued_positions.append(PositionValuation(mark, mark_source, pnl))
+
+        exposure = _gross_position_exposure(position, mark, units)
+        if exposure is not None:
+            exposures.append(exposure)
+
+    count = len(valued_positions)
+    # 空仓浮盈为零。有持仓但全部缺报价时，浮盈不可用。
+    total = sum(pnl_values, Decimal(0)) if pnl_values or not count else None
+    estimated_equity = None
+    if capital is not None and total is not None and len(pnl_values) == count:
+        estimated_equity = capital + total
+    gross_exposure = sum(exposures, Decimal(0)) if len(exposures) == count else None
+    gross_leverage = None
+    if gross_exposure is not None and estimated_equity is not None and estimated_equity > 0:
+        gross_leverage = gross_exposure / estimated_equity
+
+    return AccountValuation(
+        positions=valued_positions,
+        pnl=total,
+        return_rate=total / capital if capital and total is not None else None,
+        valued_count=len(pnl_values),
+        estimated_equity=estimated_equity,
+        gross_exposure=gross_exposure,
+        gross_leverage=gross_leverage,
+        leverage_covered_count=len(exposures),
+    )

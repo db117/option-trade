@@ -20,6 +20,7 @@ from dashboard.catalog import (
 from dashboard.market import CtpReplay
 from dashboard.products import PRODUCTS
 from dashboard.snapshots import SinaSnapshots
+from dashboard.valuation import PositionForValuation, value_account
 
 
 PositionID = Annotated[int, Path(gt=0, le=2**63 - 1)]
@@ -73,17 +74,6 @@ def validate_exchange(exchange):
 def picker_product(row):
     # OpenCTP 将同一交易所的 ETF 期权归入 ETF_O。录入下拉用标的代码细分品种。
     return row["underlying"] if row["product"] == ETF_OPTION_PRODUCT else row["product"]
-
-
-def gross_position_exposure(position, mark, quote, underlying_quote):
-    units = position["quantity"] * position["multiplier"]
-    if not position["option_type"]:
-        return abs(mark * units) if mark is not None else None
-    if (quote is None or quote.delta is None or underlying_quote is None or underlying_quote.last is None
-            or quote.action_day != underlying_quote.action_day):
-        return None
-    # 总敞口按持仓取绝对值后汇总，多空仓位不在这里抵消。
-    return abs(Decimal(str(quote.delta)) * Decimal(str(underlying_quote.last)) * units)
 
 
 def create_app(database_path, market, static_path=None, catalog=None, *, etf_market=None, quote_mode="replay"):
@@ -163,29 +153,22 @@ def create_app(database_path, market, static_path=None, catalog=None, *, etf_mar
             """).fetchall()
         capital = capital_row["capital"] if capital_row else None
         snapshots = {source: feed.snapshot() for source, feed in feeds.items()}
-        rows, pnl_values, exposures = [], [], []
+        rows = []
+        valuation_positions = []
         for position in positions:
             source = ETF_SOURCE if position["exchange"] in SECURITIES_EXCHANGES else FUTURES_SOURCE
             _, quotes = snapshots.get(source, (None, {}))
             quote = quotes.get(position["instrument"])
             underlying_quote = quotes.get(position["underlying"])
-            mark = source_of_mark = pnl = None
-            if quote and quote.bid is not None and quote.ask is not None and quote.bid <= quote.ask:
-                mark = (Decimal(str(quote.bid)) + Decimal(str(quote.ask))) / 2
-                source_of_mark = "mid"
-            elif quote and quote.last is not None and quote_mode == "latest":
-                mark = Decimal(str(quote.last))
-                source_of_mark = "last"
-            if mark is not None:
-                # 报价和开仓均价都是单位价格，乘合约乘数和手数后得到人民币盈亏。
-                direction = 1 if position["side"] == "long" else -1
-                pnl = direction * position["quantity"] * position["multiplier"] * (
-                    mark - Decimal(position["entry_price"])
-                )
-                pnl_values.append(pnl)
-            exposure = gross_position_exposure(position, mark, quote, underlying_quote)
-            if exposure is not None:
-                exposures.append(exposure)
+            valuation_positions.append(PositionForValuation(
+                side=position["side"],
+                quantity=position["quantity"],
+                multiplier=position["multiplier"],
+                entry_price=Decimal(position["entry_price"]),
+                is_option=bool(position["option_type"]),
+                quote=quote,
+                underlying_quote=underlying_quote,
+            ))
             rows.append({
                 **dict(position),
                 "product": picker_product(position),
@@ -194,19 +177,12 @@ def create_app(database_path, market, static_path=None, catalog=None, *, etf_mar
                 "quote_mode": quote_mode,
                 "quote": asdict(quote) if quote else None,
                 "underlying_quote": asdict(underlying_quote) if underlying_quote else None,
-                "mark": amount(mark),
-                "mark_source": source_of_mark,
-                "pnl": amount(pnl),
             })
-        # 空仓的浮盈是零。有持仓但全部缺报价时，汇总显示为空。
-        total = sum(pnl_values, Decimal(0)) if pnl_values or not rows else None
-        estimated_equity = None
-        if capital is not None and len(pnl_values) == len(rows):
-            estimated_equity = Decimal(capital) + total
-        gross_exposure = sum(exposures, Decimal(0)) if len(exposures) == len(rows) else None
-        gross_leverage = None
-        if gross_exposure is not None and estimated_equity is not None and estimated_equity > 0:
-            gross_leverage = gross_exposure / estimated_equity
+        valuation = value_account(
+            Decimal(capital) if capital is not None else None, valuation_positions, quote_mode=quote_mode,
+        )
+        for row, valued in zip(rows, valuation.positions, strict=True):
+            row.update(mark=amount(valued.mark), mark_source=valued.mark_source, pnl=amount(valued.pnl))
         return {
             "contract": asdict(SILVER_REPLAY),
             "capital": capital,
@@ -225,14 +201,14 @@ def create_app(database_path, market, static_path=None, catalog=None, *, etf_mar
                 ],
             },
             "summary": {
-                "pnl": amount(total),
-                "return_rate": amount(total / Decimal(capital)) if capital and total is not None else None,
+                "pnl": amount(valuation.pnl),
+                "return_rate": amount(valuation.return_rate),
                 "count": len(rows),
-                "valued_count": len(pnl_values),
-                "estimated_equity": amount(estimated_equity),
-                "gross_exposure": amount(gross_exposure),
-                "gross_leverage": amount(gross_leverage),
-                "leverage_covered_count": len(exposures),
+                "valued_count": valuation.valued_count,
+                "estimated_equity": amount(valuation.estimated_equity),
+                "gross_exposure": amount(valuation.gross_exposure),
+                "gross_leverage": amount(valuation.gross_leverage),
+                "leverage_covered_count": valuation.leverage_covered_count,
             },
             "positions": rows,
         }
