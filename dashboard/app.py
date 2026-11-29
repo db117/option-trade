@@ -75,6 +75,17 @@ def picker_product(row):
     return row["underlying"] if row["product"] == ETF_OPTION_PRODUCT else row["product"]
 
 
+def gross_position_exposure(position, mark, quote, underlying_quote):
+    units = position["quantity"] * position["multiplier"]
+    if not position["option_type"]:
+        return abs(mark * units) if mark is not None else None
+    if (quote is None or quote.delta is None or underlying_quote is None or underlying_quote.last is None
+            or quote.action_day != underlying_quote.action_day):
+        return None
+    # 总敞口按持仓取绝对值后汇总，多空仓位不在这里抵消。
+    return abs(Decimal(str(quote.delta)) * Decimal(str(underlying_quote.last)) * units)
+
+
 def create_app(database_path, market, static_path=None, catalog=None, *, etf_market=None, quote_mode="replay"):
     if catalog is None:
         catalog = ContractCatalog()
@@ -145,13 +156,14 @@ def create_app(database_path, market, static_path=None, catalog=None, *, etf_mar
         with connection(database_path) as database:
             capital_row = database.execute("SELECT capital FROM account WHERE id = 1").fetchone()
             positions = database.execute("""
-                SELECT p.*, c.product, c.name, c.month, c.expiry, c.underlying, c.multiplier
+                SELECT p.*, c.product, c.name, c.month, c.expiry, c.underlying, c.multiplier,
+                       c.option_type
                 FROM positions AS p JOIN contracts AS c USING (exchange, instrument)
                 ORDER BY p.id
             """).fetchall()
         capital = capital_row["capital"] if capital_row else None
         snapshots = {source: feed.snapshot() for source, feed in feeds.items()}
-        rows, pnl_values = [], []
+        rows, pnl_values, exposures = [], [], []
         for position in positions:
             source = ETF_SOURCE if position["exchange"] in SECURITIES_EXCHANGES else FUTURES_SOURCE
             _, quotes = snapshots.get(source, (None, {}))
@@ -171,6 +183,9 @@ def create_app(database_path, market, static_path=None, catalog=None, *, etf_mar
                     mark - Decimal(position["entry_price"])
                 )
                 pnl_values.append(pnl)
+            exposure = gross_position_exposure(position, mark, quote, underlying_quote)
+            if exposure is not None:
+                exposures.append(exposure)
             rows.append({
                 **dict(position),
                 "product": picker_product(position),
@@ -185,6 +200,13 @@ def create_app(database_path, market, static_path=None, catalog=None, *, etf_mar
             })
         # 空仓的浮盈是零。有持仓但全部缺报价时，汇总显示为空。
         total = sum(pnl_values, Decimal(0)) if pnl_values or not rows else None
+        estimated_equity = None
+        if capital is not None and len(pnl_values) == len(rows):
+            estimated_equity = Decimal(capital) + total
+        gross_exposure = sum(exposures, Decimal(0)) if len(exposures) == len(rows) else None
+        gross_leverage = None
+        if gross_exposure is not None and estimated_equity is not None and estimated_equity > 0:
+            gross_leverage = gross_exposure / estimated_equity
         return {
             "contract": asdict(SILVER_REPLAY),
             "capital": capital,
@@ -207,6 +229,10 @@ def create_app(database_path, market, static_path=None, catalog=None, *, etf_mar
                 "return_rate": amount(total / Decimal(capital)) if capital and total is not None else None,
                 "count": len(rows),
                 "valued_count": len(pnl_values),
+                "estimated_equity": amount(estimated_equity),
+                "gross_exposure": amount(gross_exposure),
+                "gross_leverage": amount(gross_leverage),
+                "leverage_covered_count": len(exposures),
             },
             "positions": rows,
         }

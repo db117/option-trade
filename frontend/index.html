@@ -36,6 +36,19 @@
             <strong :class="pnlClass(state?.summary.return_rate)">{{ percentage(state?.summary.return_rate) }}</strong>
             <small v-if="state && state.capital === null">设置本金后计算</small>
           </section>
+            <section class="card"
+                     title="总敞口 ÷ 估算账户权益（本金 + 当前持仓浮盈）。期权按 Delta 换算敞口，各笔持仓取绝对值后相加。">
+                <span>总持仓杠杆率</span>
+                <strong>{{ leverageNumber(state?.summary.gross_leverage) }}</strong>
+                <template v-if="state">
+                    <small v-if="state.capital === null">设置本金后计算</small>
+                    <small v-else-if="state.summary.leverage_covered_count < state.summary.count">敞口覆盖
+                        {{ state.summary.leverage_covered_count }} / {{ state.summary.count }} 笔</small>
+                    <small v-else-if="state.summary.estimated_equity == null">持仓估值不完整</small>
+                    <small v-else-if="Number(state.summary.estimated_equity) <= 0">估算权益须为正数</small>
+                    <small v-else>估算权益 {{ money(state.summary.estimated_equity) }}</small>
+                </template>
+            </section>
         </div>
 
         <section v-if="capitalEditing" class="panel editor" aria-labelledby="capital-heading">

@@ -1,7 +1,8 @@
-import { createApp, computed, onMounted, onUnmounted, ref } from "./vue.js";
+import {computed, createApp, onMounted, onUnmounted, ref} from "./vue.js";
 
 const currency = new Intl.NumberFormat("zh-CN", { style: "currency", currency: "CNY" });
 const decimal = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 5 });
+const leverage = new Intl.NumberFormat("zh-CN", {maximumFractionDigits: 2});
 const percent = new Intl.NumberFormat("zh-CN", { style: "percent", maximumFractionDigits: 2 });
 const statuses = {
   connecting: "连接中",
@@ -219,6 +220,7 @@ createApp({
       money: (value) => value == null ? "—" : currency.format(value),
       percentage: (value) => value == null ? "—" : percent.format(value),
       quoteNumber: (value) => value == null ? "—" : decimal.format(value),
+      leverageNumber: (value) => value == null ? "—" : `${leverage.format(value)} 倍`,
       pnlClass: (value) => Number(value) > 0 ? "gain" : Number(value) < 0 ? "loss" : "",
       quoteDate: (quote) => quote ? [displayDay(quote.action_day), quote.time].filter(Boolean).join(" ") : "—",
     };

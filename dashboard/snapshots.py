@@ -1,5 +1,7 @@
 import logging
+import math
 import re
+from dataclasses import replace
 from datetime import datetime
 from threading import Condition, Thread
 from urllib.parse import quote
@@ -76,20 +78,40 @@ def parse_quote(symbol, fields):
     return Quote(day, trading_day, time, last, bid, ask)
 
 
+def sina_etf_delta(fields, last):
+    try:
+        delta = float(fields[5])
+        volatility = float(fields[9])
+        greeks_last = price(fields[14])
+    except (IndexError, ValueError):
+        return None
+    # Greeks 没有独立时间戳。同批的最新价一致且波动率有效时才采用 Delta。
+    if (last is None or greeks_last != last or not math.isfinite(volatility)
+            or volatility <= 0 or not -1 <= delta <= 1):
+        return None
+    return delta
+
+
 def fetch_sina(symbols):
+    greeks = {symbol: "CON_SO_" + symbol.removeprefix("CON_OP_")
+              for symbol in symbols if symbol.startswith("CON_OP_")}
     request = Request(
-        "https://hq.sinajs.cn/list=" + quote(",".join(symbols), safe=",_"),
+        "https://hq.sinajs.cn/list=" + quote(",".join([*symbols, *greeks.values()]), safe=",_"),
         headers={"Referer": "https://finance.sina.com.cn/", "Cache-Control": "no-cache"},
     )
     with urlopen(request, timeout=5) as response:
         payload = response.read().decode("gb18030", errors="replace")
     if not QUOTE_LINE.search(payload):
         raise OSError("Unexpected Sina quote response")
-    return {
-        symbol: parsed
-        for symbol, values in QUOTE_LINE.findall(payload)
-        if (parsed := parse_quote(symbol, values.split(","))) is not None
-    }
+    records = {symbol: values.split(",") for symbol, values in QUOTE_LINE.findall(payload)}
+    quotes = {}
+    for symbol in symbols:
+        parsed = parse_quote(symbol, records.get(symbol, []))
+        if parsed is not None:
+            if symbol in greeks:
+                parsed = replace(parsed, delta=sina_etf_delta(records.get(greeks[symbol], []), parsed.last))
+            quotes[symbol] = parsed
+    return quotes
 
 
 def at_least_as_recent(incoming, previous):

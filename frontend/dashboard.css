@@ -39,7 +39,12 @@ h1 { font-size: clamp(20px, 3vw, 27px); letter-spacing: .025em; }
 }
 .feed-status[data-connected="true"]::before { background: #72d8a5; }
 main { padding-block: 36px 64px; }
-.overview { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+
+.overview {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 16px;
+}
 .card, .panel { border: 1px solid var(--border); border-radius: 12px; background: #fff; }
 .card { min-height: 145px; padding: 22px; display: grid; align-content: start; justify-items: start; gap: 8px; }
 .card span { color: var(--quiet); font-size: 14px; }

@@ -31,6 +31,28 @@ class Replay:
 
 
 class DashboardTest(unittest.TestCase):
+    def test_total_leverage_sums_absolute_delta_exposure_and_uses_estimated_equity(self):
+        quotes = {
+            "ag2701C9700": Quote("20261127", "20261127", "15:00:00", 105, 104, 106, delta=0.5),
+            "ag2701": Quote("20261127", "20261127", "15:00:00", 11000, 10999, 11001),
+        }
+        with TemporaryDirectory() as directory:
+            app = create_app(Path(directory) / "account.sqlite3", Replay(quotes))
+            with TestClient(app) as client:
+                position = {"exchange": "SHFE", "instrument": "ag2701C9700",
+                            "side": "long", "quantity": 2, "entry_price": "100"}
+                self.assertEqual(client.post("/api/positions", json=position).status_code, 201)
+                self.assertEqual(client.post("/api/positions", json={
+                    **position, "side": "short", "quantity": 1, "entry_price": "105",
+                }).status_code, 201)
+                self.assertIsNone(client.get("/api/dashboard").json()["summary"]["gross_leverage"])
+                self.assertEqual(client.put("/api/capital", json={"capital": "99850"}).status_code, 204)
+                with client.websocket_connect("/ws") as stream:
+                    summary = stream.receive_json()["summary"]
+                    self.assertEqual(summary["gross_exposure"], "247500")
+                    self.assertEqual(summary["estimated_equity"], "100000")
+                    self.assertEqual(summary["gross_leverage"], "2.475")
+
     def test_latest_quote_uses_last_trade_if_bid_or_ask_is_missing(self):
         quotes = {
             "ag2701C9700": Quote("20261128", "", "02:30:00", 1077, None, 1158),
@@ -90,7 +112,7 @@ class DashboardTest(unittest.TestCase):
             raise CatalogUnavailable
 
         etf_quotes = {
-            "10011428": Quote("20261127", "20261127", "10:42:00", 0.025, 0.024, 0.026),
+            "10011428": Quote("20261127", "20261127", "10:42:00", 0.025, 0.024, 0.026, delta=0.5),
             "510050": Quote("20261127", "20261127", "10:42:00", 2.95, 2.949, 2.951),
         }
         with TemporaryDirectory() as directory:
@@ -126,6 +148,9 @@ class DashboardTest(unittest.TestCase):
                     )
                     self.assertEqual(snapshot["summary"]["pnl"], "125")
                     self.assertEqual([row["quote_source"] for row in snapshot["positions"]], ["OpenCTP TTS", "SimNow"])
+                    self.assertEqual(snapshot["summary"]["leverage_covered_count"], 1)
+                    self.assertIsNone(snapshot["summary"]["gross_exposure"])
+                    self.assertIsNone(snapshot["summary"]["gross_leverage"])
 
             with TestClient(create_app(
                 database, Replay(), catalog=ContractCatalog(unavailable), etf_market=Replay(etf_quotes),

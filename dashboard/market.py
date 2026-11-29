@@ -18,6 +18,7 @@ class Quote:
     last: float | None
     bid: float | None
     ask: float | None
+    delta: float | None = None
 
 
 def valid_price(value):
