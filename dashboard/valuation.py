@@ -37,6 +37,7 @@ class AccountValuation:
 
 
 def _mark(quote: Quote | None, quote_mode: str) -> tuple[Decimal | None, Literal["mid", "last"] | None]:
+    # 优先使用有效买卖中间价。快照模式下盘口不可用时可回退到最近成交价。
     if quote is None:
         return None, None
     if quote.bid is not None and quote.ask is not None and quote.bid <= quote.ask:
@@ -49,6 +50,7 @@ def _mark(quote: Quote | None, quote_mode: str) -> tuple[Decimal | None, Literal
 def _gross_position_exposure(
     position: PositionForValuation, mark: Decimal | None, units: int,
 ) -> Decimal | None:
+    # 计算单笔持仓敞口的绝对值。期权需要同一报价日的 Delta 和标的价格。
     if not position.is_option:
         return abs(mark * units) if mark is not None else None
     quote = position.quote

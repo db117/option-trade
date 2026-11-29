@@ -25,11 +25,13 @@ class Quote:
 
 
 def valid_price(value):
+    # 将非正数、非有限值和 SDK 的最大浮点数占位视为缺价。
     return value if math.isfinite(value) and 0 < value < sys.float_info.max else None
 
 
 class CtpReplay:
     def __init__(self, source, front, sdk_module, *, encode_symbols=False):
+        # 保存行情前置与 SDK 配置，准备订阅状态和采集线程。
         self._source = source
         self._front = front
         self._sdk_module = sdk_module
@@ -44,30 +46,36 @@ class CtpReplay:
         self._worker = Thread(target=self._run, name=f"{source}-replay", daemon=True)
 
     def start(self):
+        # 启动后台线程，由它加载 SDK 并连接行情前置。
         self._worker.start()
 
     def close(self):
+        # 通知后台线程退出并等待它释放 CTP 行情连接。
         self._stop.set()
         self._worker.join()
 
     def subscribe(self, instruments):
+        # 更新目标订阅集合并移除已取消订阅的报价。后台线程负责向行情前置提交变化。
         with self._lock:
             self._desired = set(instruments)
             self._rejected.intersection_update(instruments)
             self._quotes = {code: quote for code, quote in self._quotes.items() if code in instruments}
 
     def snapshot(self):
+        # 在锁内复制报价。已连接但部分合约被拒绝订阅时，返回订阅异常状态。
         with self._lock:
             status = "subscription_error" if self._status == "connected" and self._rejected else self._status
             return status, self._quotes.copy()
 
     def _connection(self, status):
+        # 切换连接状态并更新会话编号，让订阅同步循环识别出重连。
         with self._lock:
             self._status = status
             self._session += 1
             self._rejected.clear()
 
     def _run(self):
+        # 初始化 CTP 行情接口、注册回调并维护订阅，后台线程退出时释放接口。
         try:
             sdk = import_module(self._sdk_module)
 
@@ -77,6 +85,7 @@ class CtpReplay:
 
                 class Spi(sdk.CThostFtdcMdSpi):
                     def OnFrontConnected(self):
+                        # 行情前置连通后，提交回放使用的 BrokerID 登录请求。
                         login = sdk.CThostFtdcReqUserLoginField()
                         login.BrokerID = "9999"
                         replay._connection("connecting")
@@ -84,15 +93,18 @@ class CtpReplay:
                             replay._connection("error")
 
                     def OnRspUserLogin(self, login, info, request_id, is_last):
+                        # 处理登录回报。收到最后一条且登录有效时，允许后台线程发送订阅。
                         if info is not None and info.ErrorID:
                             replay._connection("error")
                         elif is_last:
                             replay._connection("connected" if login is not None else "error")
 
                     def OnFrontDisconnected(self, reason):
+                        # 把连接标记为已断开，继续保留最后收到的有效报价。
                         replay._connection("disconnected")
 
                     def OnRspSubMarketData(self, instrument, info, request_id, is_last):
+                        # 记录仍在目标订阅集合内、且被前置拒绝的合约代码。
                         if instrument is None or info is None or not info.ErrorID:
                             return
                         code = instrument.InstrumentID
@@ -102,6 +114,7 @@ class CtpReplay:
                                 replay._rejected.add(code)
 
                     def OnRtnDepthMarketData(self, tick):
+                        # 把 SDK 报价转为统一字段，只缓存仍需订阅的合约，并清除它之前的订阅拒绝记录。
                         if tick is None:
                             return
                         code = tick.InstrumentID
@@ -136,6 +149,7 @@ class CtpReplay:
         return operation(codes)
 
     def _sync_subscriptions(self, api):
+        # 比较目标集合与当前会话已订阅的代码，分别提交新增和取消订阅。
         session = None
         subscribed = set()
         while not self._stop.wait(0.2):

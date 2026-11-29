@@ -18,6 +18,7 @@ FUTURES_SYMBOL = re.compile(r"([A-Za-z]+)([0-9]{3,4})(?:-?([CPcp])-?([0-9]+))?")
 
 
 def sina_symbol(code, securities):
+    # 把交易所合约代码转为新浪查询代码，未识别的格式返回 None。
     if re.fullmatch(r"[0-9]{8}", code) and securities:
         return f"CON_OP_{code}"
     if re.fullmatch(r"[0-9]{6}", code):
@@ -40,6 +41,7 @@ def sina_symbol(code, securities):
 
 
 def price(raw):
+    # 将行情文本转成有效的正数价格，无法解析或价格无效时返回 None。
     try:
         return valid_price(float(raw))
     except ValueError:
@@ -48,6 +50,7 @@ def price(raw):
 
 def parse_quote(symbol, fields):
     # 新浪的证券、期权、金融期货和商品期货各有自己的字段顺序。
+    # 校验报价日期、时间和价格后生成统一报价。至少需要成交价或一侧盘口有效。
     is_option = symbol.startswith(("CON_OP_", "P_OP_"))
     try:
         if is_option:
@@ -79,6 +82,7 @@ def parse_quote(symbol, fields):
 
 
 def finite_number(raw):
+    # 解析允许为零或负数的 Greeks 数值，并滤除无效文本和非有限值。
     try:
         value = float(raw)
     except ValueError:
@@ -87,6 +91,7 @@ def finite_number(raw):
 
 
 def sina_etf_greeks(fields, last):
+    # 提取通过校验的 ETF 期权 Greeks 字段。无法确认同批报价时返回空字典。
     try:
         volatility = price(fields[9])
         greeks_last = price(fields[14])
@@ -105,6 +110,7 @@ def sina_etf_greeks(fields, last):
 
 
 def fetch_sina(symbols):
+    # 向新浪批量请求报价和 ETF 期权 Greeks，返回按新浪代码索引的统一报价。
     greeks = {symbol: "CON_SO_" + symbol.removeprefix("CON_OP_")
               for symbol in symbols if symbol.startswith("CON_OP_")}
     request = Request(
@@ -127,6 +133,7 @@ def fetch_sina(symbols):
 
 
 def at_least_as_recent(incoming, previous):
+    # 判断新报价能否覆盖缓存。先比较报价日期，同日且都有时刻时再比较时刻。
     if incoming.action_day != previous.action_day:
         return incoming.action_day > previous.action_day
     return not incoming.time or not previous.time or incoming.time >= previous.time
@@ -134,6 +141,7 @@ def at_least_as_recent(incoming, previous):
 
 class SinaSnapshots:
     def __init__(self, *, securities=False, fetch=fetch_sina, interval=5):
+        # 设置证券或期货快照模式、抓取函数和轮询间隔，准备后台线程。
         self._securities = securities
         self._fetch = fetch
         self._interval = interval
@@ -145,15 +153,18 @@ class SinaSnapshots:
         self._worker = Thread(target=self._run, name="sina-snapshots", daemon=True)
 
     def start(self):
+        # 启动新浪快照轮询线程。
         self._worker.start()
 
     def close(self):
+        # 唤醒等待中的线程，让它退出轮询后再完成关闭。
         with self._changed:
             self._closed = True
             self._changed.notify()
         self._worker.join()
 
     def subscribe(self, instruments):
+        # 替换要轮询的合约集合，保留仍被订阅的报价，集合变化时唤醒线程。
         with self._changed:
             if instruments == self._codes:
                 return
@@ -163,10 +174,12 @@ class SinaSnapshots:
             self._changed.notify()
 
     def snapshot(self):
+        # 读取当前轮询状态和报价副本，供看板汇总使用。
         with self._changed:
             return self._status, self._quotes.copy()
 
     def _run(self):
+        # 等待有持仓后分批请求新浪报价。请求失败时保留仍在订阅中的最新有效报价。
         while True:
             with self._changed:
                 self._changed.wait_for(lambda: self._closed or self._codes)

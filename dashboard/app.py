@@ -1,7 +1,6 @@
 import asyncio
 import os
-import sqlite3
-from contextlib import asynccontextmanager, closing, contextmanager
+from contextlib import asynccontextmanager
 from dataclasses import asdict
 from decimal import Decimal
 from pathlib import Path as FilePath
@@ -14,9 +13,8 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from dashboard.catalog import (
-    ETF_OPTION_PRODUCT, EXCHANGES, SECURITIES_EXCHANGES, SILVER_REPLAY, Contract, ContractCatalog, fetch_public,
-)
+from dashboard.catalog import EXCHANGES, SILVER_REPLAY, ContractCatalog, fetch_public, picker_product
+from dashboard.database import connection
 from dashboard.market import CtpReplay
 from dashboard.market_routing import ETF_SOURCE, FUTURES_SOURCE, MarketRouter, PositionInstruments
 from dashboard.products import PRODUCTS
@@ -40,50 +38,30 @@ class PositionInput(BaseModel):
     entry_price: Decimal = Field(ge=0, max_digits=14, decimal_places=4)
 
 
-@contextmanager
-def connection(path):
-    with closing(sqlite3.connect(path)) as database, database:
-        database.row_factory = sqlite3.Row
-        yield database
-
-
 def amount(value):
     # 金额以十进制字符串返回，避免序列化成浮点数时引入舍入误差。
     return format(value.normalize(), "f") if value is not None else None
 
 
-def save_contract(database, contract):
-    database.execute(
-        """INSERT INTO contracts VALUES (:exchange, :instrument, :product, :name, :month, :expiry,
-                                        :underlying, :multiplier, :option_type, :strike)
-           ON CONFLICT(exchange, instrument) DO UPDATE SET
-               product = excluded.product, name = excluded.name, month = excluded.month, expiry = excluded.expiry,
-               underlying = excluded.underlying, multiplier = excluded.multiplier,
-               option_type = excluded.option_type, strike = excluded.strike""",
-        asdict(contract),
-    )
-
-
 def validate_exchange(exchange):
+    # 校验交易所代码，未知代码统一返回 HTTP 422。
     if exchange not in EXCHANGES:
         raise HTTPException(422, "无法识别此交易所")
 
 
-def picker_product(row):
-    # OpenCTP 将同一交易所的 ETF 期权归入 ETF_O。录入下拉用标的代码细分品种。
-    return row["underlying"] if row["product"] == ETF_OPTION_PRODUCT else row["product"]
-
-
 def position_instruments(row):
+    # 把持仓查询结果转成行情路由需要的交易所、合约代码和标的代码。
     return PositionInstruments(row["exchange"], row["instrument"], row["underlying"])
 
 
 def create_app(database_path, market, static_path=None, catalog=None, *, etf_market=None, quote_mode="replay"):
+    # 组装看板的 HTTP 和 WebSocket 入口。行情与合约目录可以替换，便于使用可控数据测试。
     if catalog is None:
-        catalog = ContractCatalog()
+        catalog = ContractCatalog(database_path)
     market_router = MarketRouter(market, etf=etf_market, mode=quote_mode)
 
     def update_subscriptions():
+        # 从数据库重建当前订阅集合，供启动和持仓增删改后调用。
         with connection(database_path) as database:
             holdings = database.execute("""
                 SELECT DISTINCT p.exchange, p.instrument, c.underlying
@@ -93,6 +71,7 @@ def create_app(database_path, market, static_path=None, catalog=None, *, etf_mar
 
     @asynccontextmanager
     async def lifespan(app):
+        # 启动时初始化数据库和合约目录，根据已有持仓订阅行情。退出时关闭行情适配器。
         database_path.parent.mkdir(parents=True, exist_ok=True)
         with connection(database_path) as database:
             database.executescript("""
@@ -103,18 +82,8 @@ def create_app(database_path, market, static_path=None, catalog=None, *, etf_mar
                     id INTEGER PRIMARY KEY AUTOINCREMENT, exchange TEXT NOT NULL, instrument TEXT NOT NULL,
                     side TEXT NOT NULL, quantity INTEGER NOT NULL, entry_price TEXT NOT NULL
                 );
-                CREATE TABLE IF NOT EXISTS contracts (
-                    exchange TEXT NOT NULL, instrument TEXT NOT NULL, product TEXT NOT NULL,
-                    name TEXT NOT NULL, month TEXT NOT NULL, expiry TEXT NOT NULL, underlying TEXT NOT NULL,
-                    multiplier INTEGER NOT NULL, option_type TEXT NOT NULL, strike REAL,
-                    PRIMARY KEY (exchange, instrument)
-                );
             """)
-            if not database.execute(
-                "SELECT 1 FROM contracts WHERE exchange = ? AND instrument = ?",
-                (SILVER_REPLAY.exchange, SILVER_REPLAY.instrument),
-            ).fetchone():
-                save_contract(database, SILVER_REPLAY)
+        await run_in_threadpool(catalog.initialize)
         update_subscriptions()
         with market_router.running():
             yield
@@ -124,6 +93,7 @@ def create_app(database_path, market, static_path=None, catalog=None, *, etf_mar
 
     def dashboard_snapshot():
         # HTTP 查询和每秒 WebSocket 推送共用这套估值口径。
+        # 读取账户、持仓和行情，再把估值结果组装成前端需要的快照。
         with connection(database_path) as database:
             capital_row = database.execute("SELECT capital FROM account WHERE id = 1").fetchone()
             positions = database.execute("""
@@ -186,54 +156,42 @@ def create_app(database_path, market, static_path=None, catalog=None, *, etf_mar
 
     @app.get("/api/dashboard")
     async def get_dashboard():
+        # 返回一次完整快照，供 HTTP 客户端主动查询。
         return dashboard_snapshot()
 
     @app.get("/api/contracts/exchanges")
     def exchanges():
+        # 返回录入表单支持的交易所代码和中文名称。
         return [{"code": code, "name": name} for code, name in EXCHANGES.items()]
 
     @app.get("/api/contracts/products")
     async def products(exchange: str):
+        # 根据交易所返回内置品种，ETF 期权按标的 ETF 代码列出。
         validate_exchange(exchange)
         return {"items": [{"code": code, "name": name} for code, name in PRODUCTS[exchange].items()]}
 
     @app.get("/api/contracts")
     def contracts(exchange: str, product: Symbol):
+        # 校验交易所和品种后读取 SQLite 合约目录，并返回该交易所的导入状态。
         validate_exchange(exchange)
         if product not in PRODUCTS[exchange]:
             raise HTTPException(422, "无法识别此品种")
-        provider_product = ETF_OPTION_PRODUCT if exchange in SECURITIES_EXCHANGES else product
-        remote, unavailable = catalog.contracts(exchange, provider_product)
-        with connection(database_path) as database:
-            saved = database.execute(
-                "SELECT * FROM contracts WHERE exchange = ? AND product = ?", (exchange, provider_product),
-            ).fetchall()
-        listed = {row["instrument"]: dict(row) for row in saved}
-        listed.update({row.instrument: asdict(row) for row in remote})
-        items = [{**row, "product": product} for row in listed.values() if picker_product(row) == product]
-        return {"items": sorted(items, key=lambda row: (row["month"], row["instrument"])),
-                "unavailable": unavailable}
+        items, unavailable = catalog.contracts(exchange, product)
+        return {"items": items, "unavailable": unavailable}
 
     @app.put("/api/capital", status_code=204)
     async def set_capital(body: CapitalInput):
+        # 写入单账户的手录本金。传入空值时清除本金。
         with connection(database_path) as database:
             database.execute(
                 "INSERT INTO account VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET capital = excluded.capital",
                 (amount(body.capital),),
             )
 
-    async def resolve_contract(body):
+    def resolve_contract(body):
+        # 按交易所和原始代码查找本地合约。目录尚未导入时返回 503，已导入但查无合约时返回 422。
         validate_exchange(body.exchange)
-        instrument = body.instrument.strip()
-        # 本地保存的合约资料允许用户在 OpenCTP 暂不可用时仍编辑已录入持仓。
-        with connection(database_path) as database:
-            saved = database.execute(
-                "SELECT * FROM contracts WHERE exchange = ? AND instrument = ? COLLATE NOCASE",
-                (body.exchange, instrument),
-            ).fetchone()
-        if saved:
-            return Contract(**saved)
-        contract, unavailable = await run_in_threadpool(catalog.find, body.exchange, instrument)
+        contract, unavailable = catalog.find(body.exchange, body.instrument.strip())
         if contract:
             return contract
         if unavailable:
@@ -241,13 +199,14 @@ def create_app(database_path, market, static_path=None, catalog=None, *, etf_mar
         raise HTTPException(422, "无法识别此合约")
 
     def position_values(body, contract):
+        # 用目录中的标准代码和用户录入的方向、手数及均价生成持仓写入参数。
         return contract.exchange, contract.instrument, body.side, body.quantity, amount(body.entry_price)
 
     @app.post("/api/positions", status_code=201)
     async def add_position(body: PositionInput):
-        contract = await resolve_contract(body)
+        # 新增一笔持仓，提交数据库后重算订阅并返回持仓 ID。
+        contract = resolve_contract(body)
         with connection(database_path) as database:
-            save_contract(database, contract)
             position_id = database.execute(
                 "INSERT INTO positions (exchange, instrument, side, quantity, entry_price) VALUES (?, ?, ?, ?, ?)",
                 position_values(body, contract),
@@ -257,7 +216,8 @@ def create_app(database_path, market, static_path=None, catalog=None, *, etf_mar
 
     @app.put("/api/positions/{position_id}", status_code=204)
     async def edit_position(position_id: PositionID, body: PositionInput):
-        contract = await resolve_contract(body)
+        # 按 ID 替换持仓资料。合约变更后会重新计算合约和标的的订阅。
+        contract = resolve_contract(body)
         with connection(database_path) as database:
             updated = database.execute(
                 "UPDATE positions SET exchange = ?, instrument = ?, side = ?, quantity = ?, entry_price = ? WHERE id = ?",
@@ -265,11 +225,11 @@ def create_app(database_path, market, static_path=None, catalog=None, *, etf_mar
             ).rowcount
             if not updated:
                 raise HTTPException(404, "持仓已移除")
-            save_contract(database, contract)
         update_subscriptions()
 
     @app.delete("/api/positions/{position_id}", status_code=204)
     async def delete_position(position_id: PositionID):
+        # 移除指定持仓，再根据剩余持仓重算订阅。
         with connection(database_path) as database:
             deleted = database.execute("DELETE FROM positions WHERE id = ?", (position_id,)).rowcount
         if not deleted:
@@ -278,6 +238,7 @@ def create_app(database_path, market, static_path=None, catalog=None, *, etf_mar
 
     @app.websocket("/ws")
     async def stream(websocket: WebSocket):
+        # 校验 WebSocket 来源后每秒推送一次完整看板快照，客户端断开时结束推送。
         origin = websocket.headers.get("origin")
         if origin and origin != f"http://{websocket.headers.get('host')}":
             await websocket.close(code=1008)
@@ -293,6 +254,7 @@ def create_app(database_path, market, static_path=None, catalog=None, *, etf_mar
     if static_path is not None:
         @app.get("/", include_in_schema=False)
         async def index():
+            # 返回 Vue 看板的 HTML 入口。静态资源由应用单独挂载。
             return FileResponse(static_path / "index.html")
 
         app.mount("/assets", StaticFiles(directory=static_path, check_dir=False), name="assets")
@@ -310,11 +272,12 @@ elif configured_mode == "replay":
 else:
     raise ValueError("DASHBOARD_QUOTE_MODE must be latest or replay")
 
+database_path = FilePath(os.environ.get("DASHBOARD_DB", "data/account.sqlite3"))
 app = create_app(
-    FilePath(os.environ.get("DASHBOARD_DB", "data/account.sqlite3")),
+    database_path,
     futures_feed,
     FilePath(__file__).with_name("static"),
-    ContractCatalog(fetch_public),
+    ContractCatalog(database_path, fetch_public),
     etf_market=etf_feed,
     quote_mode=configured_mode,
 )

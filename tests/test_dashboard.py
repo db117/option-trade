@@ -11,6 +11,7 @@ from dashboard.market import Quote
 
 class Replay:
     def __init__(self, quotes=None):
+        # 准备测试用报价字典以及空的初始订阅集合。
         self.instruments = set()
         self.quotes = quotes if quotes is not None else {
             "ag2701C9700": Quote("20261126", "20261127", "18:03:28", 99, 104, 106),
@@ -18,20 +19,25 @@ class Replay:
         }
 
     def start(self):
+        # 满足行情适配器的启动约定，测试报价由内存提供。
         pass
 
     def close(self):
+        # 满足行情适配器的关闭约定，无后台资源需要释放。
         pass
 
     def subscribe(self, instruments):
+        # 记录当前订阅集合，使测试报价随持仓变化。
         self.instruments = instruments
 
     def snapshot(self):
+        # 返回已连接状态和已订阅代码的测试报价。
         return "connected", {code: self.quotes[code] for code in self.instruments}
 
 
 class DashboardTest(unittest.TestCase):
     def test_total_leverage_sums_absolute_delta_exposure_and_uses_estimated_equity(self):
+        # 验证同一合约的多空敞口取绝对值后相加，并以估算账户权益为分母。
         quotes = {
             "ag2701C9700": Quote("20261127", "20261127", "15:00:00", 105, 104, 106, delta=0.5),
             "ag2701": Quote("20261127", "20261127", "15:00:00", 11000, 10999, 11001),
@@ -54,6 +60,7 @@ class DashboardTest(unittest.TestCase):
                     self.assertEqual(summary["gross_leverage"], "2.475")
 
     def test_latest_quote_uses_last_trade_if_bid_or_ask_is_missing(self):
+        # 验证快照缺少一侧盘口时仍能按最近成交价估值，且响应标明价格来源。
         quotes = {
             "ag2701C9700": Quote("20261128", "", "02:30:00", 1077, None, 1158),
             "ag2701": Quote("20261128", "", "02:30:00", 10333, 10310, 10345),
@@ -75,7 +82,9 @@ class DashboardTest(unittest.TestCase):
                 self.assertEqual(holding["pnl"], "1155")
 
     def test_partial_replay_valuation_tracks_pnl_and_exposure_coverage_separately(self):
+        # 验证回放部分缺价时，浮盈和敞口的覆盖情况可以不同。
         def fetch(endpoint, params):
+            # 提供用于验证期货持仓敞口的白银期货资料。
             return [{
                 "ExchangeID": "SHFE", "ProductID": "ag", "InstrumentID": "ag2701",
                 "InstrumentName": "ag2701", "ProductClass": "1",
@@ -88,7 +97,8 @@ class DashboardTest(unittest.TestCase):
             "ag2701": Quote("20261127", "20261127", "15:00:00", 11000, 10999, 11001),
         }
         with TemporaryDirectory() as directory:
-            app = create_app(Path(directory) / "account.sqlite3", Replay(quotes), catalog=ContractCatalog(fetch))
+            database = Path(directory) / "account.sqlite3"
+            app = create_app(database, Replay(quotes), catalog=ContractCatalog(database, fetch))
             with TestClient(app) as client:
                 self.assertEqual(client.put("/api/capital", json={"capital": "10000"}).status_code, 204)
                 option = {"exchange": "SHFE", "instrument": "ag2701C9700",
@@ -108,7 +118,9 @@ class DashboardTest(unittest.TestCase):
                 })
 
     def test_futures_option_groups_by_underlying_contract_month(self):
+        # 验证商品期权按标的合约月份分组，即使期权在前一个月到期。
         def fetch(endpoint, params):
+            # 构造与样例合约月份相同、行权价不同的一条期权记录。
             return [{
                 "ExchangeID": "SHFE", "ProductID": "ag_o", "InstrumentID": "ag2701C9800",
                 "InstrumentName": "ag2701C9800", "ProductClass": "2",
@@ -119,13 +131,15 @@ class DashboardTest(unittest.TestCase):
 
         with TemporaryDirectory() as directory:
             database = Path(directory) / "account.sqlite3"
-            with TestClient(create_app(database, Replay(), catalog=ContractCatalog(fetch))) as client:
+            with TestClient(create_app(database, Replay(), catalog=ContractCatalog(database, fetch))) as client:
                 response = client.get("/api/contracts?exchange=SHFE&product=ag_o").json()
                 months = {item["instrument"]: item["month"] for item in response["items"]}
                 self.assertEqual(months, {"ag2701C9700": "2027-01", "ag2701C9800": "2027-01"})
 
     def test_index_underlying_quote_is_available_only_in_latest_mode(self):
+        # 验证股指期权的数字代码标的只在快照模式订阅，两个模式都能读到期权报价。
         def fetch(endpoint, params):
+            # 提供一条以沪深 300 指数为标的的中金所期权资料。
             return [{
                 "ExchangeID": "CFFEX", "ProductID": "IO", "InstrumentID": "IO2612-C-3900",
                 "InstrumentName": "IO2612-C-3900", "ProductClass": "2",
@@ -139,8 +153,8 @@ class DashboardTest(unittest.TestCase):
         }
         for mode, source, underlying_last in (("replay", "SimNow", None), ("latest", "新浪财经", 4000)):
             with self.subTest(mode=mode), TemporaryDirectory() as directory:
-                app = create_app(Path(directory) / "account.sqlite3", Replay(quotes),
-                                 catalog=ContractCatalog(fetch), quote_mode=mode)
+                database = Path(directory) / "account.sqlite3"
+                app = create_app(database, Replay(quotes), catalog=ContractCatalog(database, fetch), quote_mode=mode)
                 with TestClient(app) as client:
                     self.assertEqual(client.post("/api/positions", json={
                         "exchange": "CFFEX", "instrument": "IO2612-C-3900",
@@ -156,8 +170,12 @@ class DashboardTest(unittest.TestCase):
                     underlying = holding["underlying_quote"]
                     self.assertEqual(underlying["last"] if underlying else None, underlying_last)
 
-    def test_catalog_selection_and_saved_contract_work_without_openctp_after_restart(self):
+    def test_imported_catalog_can_list_and_save_unheld_contracts_without_openctp_after_restart(self):
+        # 验证重启只请求缺失的交易所，且断网后仍能读取并录入从未持有的已导入合约。
         def fetch(endpoint, params):
+            # 模拟上交所返回两个 ETF 品种的有效合约，以及一条行权价格式错误的记录。
+            if params["markets"] != "SSE":
+                return []
             self.assertEqual(endpoint, "instruments")
             self.assertEqual(params, {"markets": "SSE", "products": "ETF_O"})
             etf_50 = {
@@ -171,9 +189,15 @@ class DashboardTest(unittest.TestCase):
                 etf_50,
                 {**etf_50, "InstrumentID": "10011490", "InstrumentName": "500ETF购12月7500",
                  "UnderlyingInstrID": "510500", "StrikePrice": 7.5},
+                {**etf_50, "InstrumentID": "10011491", "StrikePrice": []},
             ]
 
+        attempted = []
+
         def unavailable(endpoint, params):
+            # 模拟重启时 OpenCTP 不可用，记录请求并检查上交所是否被重复请求。
+            self.assertNotEqual(params["markets"], "SSE", "An imported exchange must not be fetched again")
+            attempted.append(params["markets"])
             raise CatalogUnavailable
 
         etf_quotes = {
@@ -186,7 +210,7 @@ class DashboardTest(unittest.TestCase):
         with TemporaryDirectory() as directory:
             database = Path(directory) / "account.sqlite3"
             with TestClient(create_app(
-                database, Replay(), catalog=ContractCatalog(fetch), etf_market=Replay(etf_quotes),
+                database, Replay(), catalog=ContractCatalog(database, fetch), etf_market=Replay(etf_quotes),
             )) as client:
                 self.assertIn("SSE", [item["code"] for item in client.get("/api/contracts/exchanges").json()])
                 products = client.get("/api/contracts/products?exchange=SSE").json()
@@ -221,8 +245,10 @@ class DashboardTest(unittest.TestCase):
                     self.assertIsNone(snapshot["summary"]["gross_leverage"])
 
             with TestClient(create_app(
-                database, Replay(), catalog=ContractCatalog(unavailable), etf_market=Replay(etf_quotes),
+                database, Replay(), catalog=ContractCatalog(database, unavailable), etf_market=Replay(etf_quotes),
             )) as client:
+                self.assertIn("SZSE", attempted)
+                startup_requests = attempted.copy()
                 restored = client.get("/api/dashboard").json()["positions"][0]
                 self.assertEqual((restored["product"], restored["month"]), ("510050", "2026-12"))
                 self.assertEqual(restored["underlying_quote"]["last"], 2.95)
@@ -236,14 +262,23 @@ class DashboardTest(unittest.TestCase):
                 fixed = client.get("/api/contracts/products?exchange=SZSE").json()["items"]
                 self.assertIn({"code": "159922", "name": "中证500ETF期权"}, fixed)
                 contracts = client.get("/api/contracts?exchange=SSE&product=510050").json()
-                self.assertTrue(contracts["unavailable"])
+                self.assertFalse(contracts["unavailable"])
                 self.assertEqual(contracts["items"][0]["instrument"], "10011428")
+                self.assertTrue(client.get("/api/contracts?exchange=SZSE&product=159922").json()["unavailable"])
                 position["quantity"] = 2
                 self.assertEqual(client.put(f"/api/positions/{position_id}", json=position).status_code, 204)
+                unheld = client.get("/api/contracts?exchange=SSE&product=510500").json()
+                self.assertEqual([item["instrument"] for item in unheld["items"]], ["10011490"])
+                self.assertEqual(client.post("/api/positions", json={
+                    **position, "instrument": "10011490",
+                }).status_code, 201)
+                self.assertEqual(attempted, startup_requests)
 
     def test_invalid_contract_and_missing_quote(self):
+        # 验证未知合约被拒绝，而已知合约在暂无报价时显示未估值。
         class NoQuoteReplay(Replay):
             def snapshot(self):
+                # 模拟行情尚在连接且没有任何报价。
                 return "connecting", {}
 
         with TemporaryDirectory() as directory:
@@ -260,6 +295,7 @@ class DashboardTest(unittest.TestCase):
                 self.assertEqual(client.delete("/api/positions/9223372036854775808").status_code, 422)
 
     def test_position_lifecycle_and_replay_valuation_survive_restart(self):
+        # 验证新增、编辑、删除后的估值结果，以及重启后本金和持仓是否恢复。
         with TemporaryDirectory() as directory:
             database = Path(directory) / "account.sqlite3"
             with TestClient(create_app(database, Replay())) as client:

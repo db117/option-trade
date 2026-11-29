@@ -15,12 +15,16 @@ _ETF = "etf"
 
 
 class _MarketAdapter(Protocol):
+    # 启动行情采集任务。
     def start(self) -> None: ...
 
+    # 停止采集任务并释放它使用的资源。
     def close(self) -> None: ...
 
+    # 用完整代码集合替换订阅，空集合表示清空。
     def subscribe(self, instruments: set[str]) -> None: ...
 
+    # 读取当前连接状态以及以合约代码为键的报价副本。
     def snapshot(self) -> tuple[str, Mapping[str, Quote]]: ...
 
 
@@ -62,11 +66,13 @@ class _Feed:
 
 
 def _market_for(exchange: str) -> str:
+    # 按交易所把沪深证券行情和期货、股指行情送往各自的适配器。
     return _ETF if exchange in SECURITIES_EXCHANGES else _FUTURES
 
 
 class MarketRouter:
     def __init__(self, futures: _MarketAdapter, *, etf: _MarketAdapter | None = None, mode: str):
+        # 登记各路行情适配器、来源名称和数字代码标的的订阅能力。
         self._mode = mode
         latest = mode == "latest"
         self._feeds = {
@@ -93,6 +99,7 @@ class MarketRouter:
 
     @contextmanager
     def running(self) -> Iterator[None]:
+        # 启动已配置的行情适配器，并在退出时按启动的逆序关闭。
         with ExitStack() as shutdown:
             for feed in self._feeds.values():
                 feed.adapter.start()

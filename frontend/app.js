@@ -26,6 +26,7 @@ const snapshotStatuses = {
 };
 
 createApp({
+  // 初始化看板状态、持仓录入草稿和模板需要的操作。
   setup() {
     const state = ref(null);
     const connected = ref(false);
@@ -44,15 +45,20 @@ createApp({
     let socket;
     let retry;
     let stopped = false;
+    // 先判断看板连接是否可用，再按行情模式解释该路行情的状态。
     function connectionLabel(feed) {
       if (!connected.value) return "等待看板更新";
       const labels = feed.mode === "latest" ? snapshotStatuses : statuses;
       return labels[feed.status] ?? "等待报价";
     }
+    // 从当前品种的合约中提取月份选项，合并重复月份。
     const months = computed(() => [...new Set(contracts.value.map((item) => item.month))]);
+    // 合约下拉只显示当前所选月份的合约。
     const listedContracts = computed(() => contracts.value.filter((item) => item.month === positionInput.value?.month));
+    // 用草稿的合约代码找出当前选项，供显示合约详情和判断能否保存。
     const selectedContract = computed(() => listedContracts.value.find((item) => item.instrument === positionInput.value?.instrument));
 
+    // 发送 HTTP 请求，有请求体时编码为 JSON，失败时优先显示后端消息。
     async function request(path, method, body) {
       const response = await fetch(path, {
         method,
@@ -68,6 +74,7 @@ createApp({
       return response;
     }
 
+    // 建立看板的 WebSocket，按当前页面协议选择 ws 或 wss。
     function connect() {
       const protocol = location.protocol === "https:" ? "wss:" : "ws:";
       socket = new WebSocket(`${protocol}//${location.host}/ws`);
@@ -76,12 +83,14 @@ createApp({
         state.value = JSON.parse(event.data);
         connected.value = true;
       };
+      // 连接断开后更新状态，页面仍在使用时延时重连。
       socket.onclose = () => {
         connected.value = false;
         if (!stopped) retry = setTimeout(connect, 1000);
       };
     }
 
+    // 挂载时开始推送，卸载时关闭连接并取消计划中的重连。
     onMounted(connect);
     onUnmounted(() => {
       stopped = true;
@@ -89,6 +98,7 @@ createApp({
       socket?.close();
     });
 
+    // 为本金和持仓写入统一管理保存状态和错误提示。
     async function mutate(operation) {
       saving.value = true;
       error.value = "";
@@ -101,12 +111,14 @@ createApp({
       }
     }
 
+    // 用最近一帧的本金初始化编辑草稿。
     function editCapital() {
       error.value = "";
       capitalInput.value = state.value?.capital ?? "";
       capitalEditing.value = true;
     }
 
+    // 保存手录本金。输入为空时提交 null 清除本金。
     function saveCapital() {
       return mutate(async () => {
         await request("/api/capital", "PUT", { capital: capitalInput.value === "" ? null : capitalInput.value });
@@ -114,6 +126,7 @@ createApp({
       });
     }
 
+    // 首次打开录入表单时加载交易所，成功后在页面内复用。
     async function loadExchanges() {
       if (exchanges.value.length) return;
       try {
@@ -123,6 +136,7 @@ createApp({
       }
     }
 
+    // 根据草稿中的交易所加载品种，并更新该下拉的加载和错误状态。
     async function loadProducts(draft) {
       const exchange = draft.exchange;
       // 用户可能已经切换交易所或关闭表单。过期响应不能填到当前选择中。
@@ -142,8 +156,10 @@ createApp({
       }
     }
 
+    // 加载当前交易所和品种的合约，向用户提示本地目录是否可用。
     async function loadContracts(draft) {
       const { exchange, product } = draft;
+      // 请求期间用户可以切换品种或关闭表单，只接收仍对应当前选择的结果。
       const current = () => positionInput.value === draft && draft.exchange === exchange && draft.product === product;
       contracts.value = [];
       contractMessage.value = "";
@@ -162,6 +178,7 @@ createApp({
       }
     }
 
+    // 切换交易所后清理旧品种及下级选择，再加载新交易所的品种。
     function exchangeChanged() {
       const draft = positionInput.value;
       draft.product = "";
@@ -169,6 +186,7 @@ createApp({
       if (draft.exchange) void loadProducts(draft);
     }
 
+    // 切换品种后清除月份、合约和旧提示，再为新品种加载合约。
     function productChanged() {
       const draft = positionInput.value;
       draft.month = "";
@@ -179,6 +197,7 @@ createApp({
       if (draft.product) void loadContracts(draft);
     }
 
+    // 打开持仓表单。编辑时复制已有持仓到独立草稿，新建时使用默认值。
     function editPosition(position) {
       error.value = "";
       products.value = [];
@@ -198,6 +217,7 @@ createApp({
       }
     }
 
+    // 根据草稿是否有 ID 选择新增或更新接口，保存成功后关闭表单。
     function savePosition() {
       if (!selectedContract.value) return;
       const { id, exchange, instrument, side, quantity, entry_price } = positionInput.value;
@@ -209,6 +229,7 @@ createApp({
       });
     }
 
+    // 确认后移除持仓。若该持仓正在编辑，一并关闭对应表单。
     function removePosition(position) {
       if (!window.confirm(`移除 ${position.instrument} 的这笔持仓？`)) return;
       return mutate(async () => {
@@ -217,18 +238,25 @@ createApp({
       });
     }
 
+    // 将行情的八位日期格式化为年月日，其他格式交由模板原样展示。
     const displayDay = (day) => /^\d{8}$/.test(day) ? `${day.slice(0, 4)}-${day.slice(4, 6)}-${day.slice(6)}` : day;
     return {
       state, connected, error, capitalEditing, capitalInput, positionInput, saving, connectionLabel,
       editCapital, saveCapital, editPosition, savePosition, removePosition, displayDay,
       exchanges, products, months, listedContracts, selectedContract, productsLoading, contractsLoading,
       productMessage, contractMessage, exchangeChanged, productChanged, loadProducts, loadContracts,
+      // 按人民币格式显示金额，缺失时显示占位符。
       money: (value) => value == null ? "—" : currency.format(value),
+      // 将浮盈相对本金的比率显示为百分比。
       percentage: (value) => value == null ? "—" : percent.format(value),
+      // 用看板统一的小数精度显示行情数值。
       quoteNumber: (value) => value == null ? "—" : decimal.format(value),
       greekFields,
+      // 显示总持仓杠杆率的倍数。
       leverageNumber: (value) => value == null ? "—" : `${leverage.format(value)} 倍`,
+      // 按浮盈正负选择样式，零值和缺失值使用默认样式。
       pnlClass: (value) => Number(value) > 0 ? "gain" : Number(value) < 0 ? "loss" : "",
+      // 组合报价日期与时刻，时刻缺失时仅显示日期。
       quoteDate: (quote) => quote ? [displayDay(quote.action_day), quote.time].filter(Boolean).join(" ") : "—",
     };
   },

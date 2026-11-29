@@ -12,6 +12,7 @@ from threading import Event
 
 class MarketDataSmokeTest:
     def __init__(self, api, login, instrument, source):
+        # 保存连接参数，并准备由 SDK 回调通知主线程的完成事件。
         super().__init__()
         self.api = api
         self.login = login
@@ -23,17 +24,20 @@ class MarketDataSmokeTest:
         self.quote = None
 
     def fail(self, message):
+        # 首次失败时记录所在阶段和错误原因，并通知主线程结束等待。
         if not self.done.is_set():
             self.error = f"{self.stage}：{message}"
             self.done.set()
 
     def response_failed(self, info):
+        # 处理 SDK 回报中的错误，同时检查本次冒烟测试是否已经结束。
         if info is not None and info.ErrorID:
             self.fail(f"CTP {info.ErrorID} {info.ErrorMsg}")
             return True
         return self.done.is_set()
 
     def OnFrontConnected(self):
+        # 在行情前置连通后发送登录请求。
         if self.done.is_set():
             return
         print("已连接行情前置", flush=True)
@@ -43,9 +47,11 @@ class MarketDataSmokeTest:
             self.fail(f"请求返回 {result}")
 
     def OnFrontDisconnected(self, reason):
+        # 若测试仍在进行，将断开原因记录为本次失败信息。
         self.fail(f"连接断开（0x{reason:04x}）")
 
     def OnRspUserLogin(self, login, info, request_id, is_last):
+        # 登录成功后按所用 SDK 的参数格式提交单合约订阅。
         if self.response_failed(info) or not is_last:
             return
         if login is None:
@@ -61,6 +67,7 @@ class MarketDataSmokeTest:
             self.fail(f"请求返回 {result}")
 
     def OnRspSubMarketData(self, instrument, info, request_id, is_last):
+        # 确认目标合约订阅成功，并切换到等待首条报价的阶段。
         if self.response_failed(info) or instrument is None:
             return
         if instrument.InstrumentID == self.instrument:
@@ -68,9 +75,11 @@ class MarketDataSmokeTest:
             print(f"订阅已确认 {self.instrument}", flush=True)
 
     def OnRspError(self, info, request_id, is_last):
+        # 将 SDK 的通用错误回报交给统一的状态处理。
         self.response_failed(info)
 
     def OnRtnDepthMarketData(self, tick):
+        # 提取目标合约的第一条报价，把无效价格占位换成空值，然后结束等待。
         if self.done.is_set() or tick is None or tick.InstrumentID != self.instrument:
             return
         quote = {
@@ -89,6 +98,7 @@ class MarketDataSmokeTest:
 
 
 def main():
+    # 读取命令行参数，启动指定 SDK 并等待一条报价。由返回值报告结果，退出时释放 SDK。
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", choices=("ctp", "tts", "sopt"), default="ctp", help="行情 SDK")
     parser.add_argument("--front", required=True, help="行情前置，格式 tcp://HOST:PORT")
