@@ -1,4 +1,4 @@
-"""Verify a CTP market data connection by receiving one quote."""
+"""订阅单个合约并接收首条报价，验证 CTP 行情连接。"""
 
 import argparse
 from getpass import getpass
@@ -8,10 +8,11 @@ import os
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event
+from typing import Any
 
 
 class MarketDataSmokeTest:
-    def __init__(self, api, login, instrument, source):
+    def __init__(self, api: Any, login: Any, instrument: str, source: str) -> None:
         # 保存连接参数，并准备由 SDK 回调通知主线程的完成事件。
         super().__init__()
         self.api = api
@@ -20,23 +21,23 @@ class MarketDataSmokeTest:
         self.source = source
         self.stage = "连接行情前置"
         self.done = Event()
-        self.error = None
-        self.quote = None
+        self.error: str | None = None
+        self.quote: dict[str, str | float | int | None] | None = None
 
-    def fail(self, message):
+    def fail(self, message: str) -> None:
         # 首次失败时记录所在阶段和错误原因，并通知主线程结束等待。
         if not self.done.is_set():
             self.error = f"{self.stage}：{message}"
             self.done.set()
 
-    def response_failed(self, info):
+    def response_failed(self, info: Any) -> bool:
         # 处理 SDK 回报中的错误，同时检查本次冒烟测试是否已经结束。
         if info is not None and info.ErrorID:
             self.fail(f"CTP {info.ErrorID} {info.ErrorMsg}")
             return True
         return self.done.is_set()
 
-    def OnFrontConnected(self):
+    def OnFrontConnected(self) -> None:
         # 在行情前置连通后发送登录请求。
         if self.done.is_set():
             return
@@ -46,11 +47,11 @@ class MarketDataSmokeTest:
         if result:
             self.fail(f"请求返回 {result}")
 
-    def OnFrontDisconnected(self, reason):
+    def OnFrontDisconnected(self, reason: int) -> None:
         # 若测试仍在进行，将断开原因记录为本次失败信息。
         self.fail(f"连接断开（0x{reason:04x}）")
 
-    def OnRspUserLogin(self, login, info, request_id, is_last):
+    def OnRspUserLogin(self, login: Any, info: Any, request_id: int, is_last: bool) -> None:
         # 登录成功后按所用 SDK 的参数格式提交单合约订阅。
         if self.response_failed(info) or not is_last:
             return
@@ -66,7 +67,7 @@ class MarketDataSmokeTest:
         if result:
             self.fail(f"请求返回 {result}")
 
-    def OnRspSubMarketData(self, instrument, info, request_id, is_last):
+    def OnRspSubMarketData(self, instrument: Any, info: Any, request_id: int, is_last: bool) -> None:
         # 确认目标合约订阅成功，并切换到等待首条报价的阶段。
         if self.response_failed(info) or instrument is None:
             return
@@ -74,11 +75,11 @@ class MarketDataSmokeTest:
             self.stage = "等待首条行情（请核对合约和交易时段）"
             print(f"订阅已确认 {self.instrument}", flush=True)
 
-    def OnRspError(self, info, request_id, is_last):
+    def OnRspError(self, info: Any, request_id: int, is_last: bool) -> None:
         # 将 SDK 的通用错误回报交给统一的状态处理。
         self.response_failed(info)
 
-    def OnRtnDepthMarketData(self, tick):
+    def OnRtnDepthMarketData(self, tick: Any) -> None:
         # 提取目标合约的第一条报价，把无效价格占位换成空值，然后结束等待。
         if self.done.is_set() or tick is None or tick.InstrumentID != self.instrument:
             return
@@ -97,7 +98,7 @@ class MarketDataSmokeTest:
         self.done.set()
 
 
-def main():
+def main() -> int:
     # 读取命令行参数，启动指定 SDK 并等待一条报价。由返回值报告结果，退出时释放 SDK。
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", choices=("ctp", "tts", "sopt"), default="ctp", help="行情 SDK")

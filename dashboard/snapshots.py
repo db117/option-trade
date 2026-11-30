@@ -2,7 +2,8 @@ import logging
 import math
 import re
 import sys
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Mapping, Sequence, Set
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime
 from threading import Condition, Lock, Thread
@@ -11,7 +12,9 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
-from dashboard.catalog import CatalogUnavailable, fetch_public
+from typing_extensions import TypedDict
+
+from dashboard.catalog import CatalogUnavailable, PublicFetcher, fetch_public
 from dashboard.market import Quote, valid_price
 
 logger = logging.getLogger(__name__)
@@ -20,7 +23,14 @@ QUOTE_LINE = re.compile(r'var hq_str_([A-Za-z0-9_]+)="([^"]*)";')
 FUTURES_SYMBOL = re.compile(r"([A-Za-z]+)([0-9]{3,4})(?:-?([CPcp])-?([0-9]+))?")
 
 
-def sina_symbol(code, securities):
+class SinaGreeks(TypedDict, total=False):
+    delta: float | None
+    gamma: float | None
+    theta: float | None
+    vega: float | None
+
+
+def sina_symbol(code: str, securities: bool) -> str | None:
     # 把交易所合约代码转为新浪查询代码，未识别的格式返回 None。
     if re.fullmatch(r"[0-9]{8}", code) and securities:
         return f"CON_OP_{code}"
@@ -43,7 +53,7 @@ def sina_symbol(code, securities):
     return f"nf_{product.upper()}{month}"
 
 
-def price(raw):
+def price(raw: str) -> float | None:
     # 将行情文本转成有效的正数价格，无法解析或价格无效时返回 None。
     try:
         return valid_price(float(raw))
@@ -51,7 +61,7 @@ def price(raw):
         return None
 
 
-def parse_quote(symbol, fields):
+def parse_quote(symbol: str, fields: Sequence[str]) -> Quote | None:
     # 新浪的证券、期权、金融期货和商品期货各有自己的字段顺序。
     # 校验报价日期、时间和价格后生成统一报价。至少需要成交价或一侧盘口有效。
     is_option = symbol.startswith(("CON_OP_", "P_OP_"))
@@ -60,7 +70,7 @@ def parse_quote(symbol, fields):
             stamp = datetime.fromisoformat(fields[32])
             day, time = stamp.strftime("%Y%m%d"), stamp.strftime("%H:%M:%S")
             last, bid, ask = map(price, (fields[2], fields[1], fields[3]))
-            # The provider reports date-only snapshots as midnight for stock options.
+            # 新浪部分股票期权快照只提供日期，并把时间填成零点。
             if symbol.startswith("CON_OP_") and time == "00:00:00":
                 time = ""
         elif symbol.startswith(("sh", "sz")):
@@ -84,7 +94,7 @@ def parse_quote(symbol, fields):
     return Quote(day, trading_day, time, last, bid, ask)
 
 
-def finite_number(raw):
+def finite_number(raw: str) -> float | None:
     # 解析允许为零或负数的 Greeks 数值，并滤除无效文本和非有限值。
     try:
         value = float(raw)
@@ -93,7 +103,7 @@ def finite_number(raw):
     return value if math.isfinite(value) else None
 
 
-def sina_etf_greeks(fields):
+def sina_etf_greeks(fields: Sequence[str]) -> SinaGreeks:
     # 同一合约的 Greeks 和行情独立更新，成交价可以不同。
     try:
         volatility = price(fields[9])
@@ -111,7 +121,7 @@ def sina_etf_greeks(fields):
     }
 
 
-def fetch_sina(symbols):
+def fetch_sina(symbols: Sequence[str]) -> dict[str, Quote]:
     # 向新浪批量请求报价和 ETF 期权 Greeks，返回按新浪代码索引的统一报价。
     greeks = {symbol: "CON_SO_" + symbol.removeprefix("CON_OP_")
               for symbol in symbols if symbol.startswith("CON_OP_")}
@@ -134,7 +144,7 @@ def fetch_sina(symbols):
     return quotes
 
 
-def at_least_as_recent(incoming, previous):
+def at_least_as_recent(incoming: Quote, previous: Quote) -> bool:
     # 判断新报价能否覆盖缓存。先比较报价日期，同日且都有时刻时再比较时刻。
     if incoming.action_day != previous.action_day:
         return incoming.action_day > previous.action_day
@@ -142,30 +152,33 @@ def at_least_as_recent(incoming, previous):
 
 
 class SinaSnapshots:
-    def __init__(self, *, securities=False, fetch=fetch_sina, interval=5):
+    def __init__(
+        self, *, securities: bool = False,
+        fetch: Callable[[Sequence[str]], Mapping[str, Quote]] = fetch_sina, interval: float = 5,
+    ) -> None:
         # 设置证券或期货快照模式、抓取函数和轮询间隔，准备后台线程。
         self._securities = securities
         self._fetch = fetch
         self._interval = interval
         self._changed = Condition()
-        self._codes = set()
-        self._quotes = {}
+        self._codes: set[str] = set()
+        self._quotes: dict[str, Quote] = {}
         self._status = "idle"
         self._closed = False
         self._worker = Thread(target=self._run, name="sina-snapshots", daemon=True)
 
-    def start(self):
+    def start(self) -> None:
         # 启动新浪快照轮询线程。
         self._worker.start()
 
-    def close(self):
+    def close(self) -> None:
         # 唤醒等待中的线程，让它退出轮询后再完成关闭。
         with self._changed:
             self._closed = True
             self._changed.notify()
         self._worker.join()
 
-    def subscribe(self, instruments):
+    def subscribe(self, instruments: Set[str]) -> None:
         # 替换要轮询的合约集合，保留仍被订阅的报价，集合变化时唤醒线程。
         with self._changed:
             if instruments == self._codes:
@@ -175,12 +188,12 @@ class SinaSnapshots:
             self._status = "connecting" if instruments else "idle"
             self._changed.notify()
 
-    def snapshot(self):
+    def snapshot(self) -> tuple[str, dict[str, Quote]]:
         # 读取当前轮询状态和报价副本，供看板汇总使用。
         with self._changed:
             return self._status, self._quotes.copy()
 
-    def _run(self):
+    def _run(self) -> None:
         # 等待有持仓后分批请求新浪报价。请求失败时保留仍在订阅中的最新有效报价。
         while True:
             with self._changed:
@@ -190,7 +203,7 @@ class SinaSnapshots:
                 requested = self._codes.copy()
             symbols = {code: sina_symbol(code, self._securities) for code in requested}
             provider_symbols = sorted({symbol for symbol in symbols.values() if symbol})
-            quotes = {}
+            quotes: dict[str, Quote] = {}
             failed = False
             for offset in range(0, len(provider_symbols), 40):
                 try:
@@ -203,7 +216,8 @@ class SinaSnapshots:
                     return
                 # 请求期间持仓可能已变化。只更新仍需订阅的代码，避免旧报价覆盖较新的快照。
                 for code in requested & self._codes:
-                    incoming = quotes.get(symbols[code])
+                    symbol = symbols[code]
+                    incoming = quotes.get(symbol) if symbol is not None else None
                     previous = self._quotes.get(code)
                     if incoming and (previous is None or at_least_as_recent(incoming, previous)):
                         self._quotes[code] = incoming
@@ -212,47 +226,59 @@ class SinaSnapshots:
                     self._changed.wait(self._interval)
 
 
+INDEX_QUOTE_MARKET = "index"
+
+
 class OpenCTPSnapshots:
-    def __init__(self, fetch=fetch_public):
+    """按估值缺口获取 OpenCTP 快照，后台更新内存中的最近有效报价。"""
+
+    def __init__(self, fetch: PublicFetcher = fetch_public) -> None:
         self._fetch = fetch
         self._lock = Lock()
-        self._quotes = {}
-        self._retry_at = {}
-        self._job = None
+        self._quotes: dict[tuple[str, str], Quote] = {}
+        self._retry_at: dict[tuple[str, str], float] = {}
+        self._job: Future[None] | None = None
 
-    def start(self):
+    def start(self) -> None:
         self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="openctp-prices")
         self._job = None
 
-    def close(self):
+    def close(self) -> None:
         self._worker.shutdown()
 
-    def get(self, instruments):
-        """Return cached quotes and schedule a batch only for prices requested by valuation."""
+    def get(self, instruments: Set[tuple[str, str]]) -> tuple[str, dict[tuple[str, str], Quote]]:
+        """立即返回已缓存的报价，并为需要更新的合约安排一批远程请求。"""
         with self._lock:
             due = sorted(key for key in instruments if monotonic() >= self._retry_at.get(key, 0))
+            # 多个看板请求共用工作线程，合约按批拉取，避免重复访问接口。
             if due and (self._job is None or self._job.done()):
                 self._job = self._worker.submit(self._load, due[:40])
             status = "connecting" if self._job and not self._job.done() else "no_quotes"
             quotes = {key: self._quotes[key] for key in instruments if key in self._quotes}
             return ("connected" if quotes else status), quotes
 
-    def _load(self, keys):
+    def _load(self, keys: Sequence[tuple[str, str]]) -> None:
+        params = {"instruments": ",".join(sorted({code for _, code in keys}))}
+        # 指数报价可能来自中证指数或证券交易所，按返回的商品类别识别，避免写死市场对应表。
+        if all(exchange != INDEX_QUOTE_MARKET for exchange, _ in keys):
+            params["markets"] = ",".join(sorted({exchange for exchange, _ in keys}))
         try:
-            rows = self._fetch("prices", {
-                "markets": ",".join(sorted({exchange for exchange, _ in keys})),
-                "instruments": ",".join(sorted({code for _, code in keys})),
-            })
+            rows = self._fetch("prices", params)
         except CatalogUnavailable:
             rows = []
-        quotes = {}
+        quotes: dict[tuple[str, str], Quote] = {}
         allowed = set(keys)
         for row in rows:
             if not isinstance(row, dict):
                 continue
             key = row.get("ExchangeID"), row.get("InstrumentID")
-            if not all(isinstance(value, str) for value in key) or key not in allowed:
+            if not all(isinstance(value, str) for value in key):
                 continue
+            if row.get("ProductClass") == "i" and (INDEX_QUOTE_MARKET, key[1]) in allowed:
+                key = INDEX_QUOTE_MARKET, key[1]
+            if key not in allowed:
+                continue
+            # 普通估值可回退到收盘或结算价，Greeks 需要另存收盘价以保证两边口径一致。
             price = None
             for field in ("LastPrice", "ClosePrice", "SettlementPrice"):
                 value = row.get(field)
@@ -270,12 +296,17 @@ class OpenCTPSnapshots:
                     datetime.strptime(update_time, "%H:%M:%S")
             except (KeyError, TypeError, ValueError):
                 continue
-            incoming = Quote(action_day, trading_day, update_time, price, None, None)
+            close = row.get("ClosePrice")
+            if (not isinstance(close, (int, float)) or isinstance(close, bool)
+                    or not 0 < close < sys.float_info.max):
+                close = None
+            incoming = Quote(action_day, trading_day, update_time, price, None, None, close=close)
             if key not in quotes or at_least_as_recent(incoming, quotes[key]):
                 quotes[key] = incoming
         with self._lock:
             for key in keys:
-                incoming, previous = quotes.get(key), self._quotes.get(key)
-                if incoming and (previous is None or at_least_as_recent(incoming, previous)):
-                    self._quotes[key] = incoming
-                self._retry_at[key] = monotonic() + (300 if incoming else 60)
+                candidate, previous = quotes.get(key), self._quotes.get(key)
+                if candidate and (previous is None or at_least_as_recent(candidate, previous)):
+                    self._quotes[key] = candidate
+                # 成功后复用报价五分钟，缺价时一分钟后再试。
+                self._retry_at[key] = monotonic() + (300 if candidate else 60)

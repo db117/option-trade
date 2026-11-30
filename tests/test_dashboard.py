@@ -556,7 +556,7 @@ class DashboardTest(unittest.TestCase):
             self.assertIsNone(first.quote)
             self.assertEqual(first.underlying_quote, spot)
             self.assertTrue(finished.wait(2))
-            snapshots.close()  # Wait for the asynchronous price to reach the cache.
+            snapshots.close()  # 等后台请求完成并写入报价缓存。
             result = router.snapshot(positions).positions[0]
             self.assertEqual(result.source, "OpenCTP")
             self.assertEqual((result.quote.last, result.quote.trading_day), (0.03, "20261127"))

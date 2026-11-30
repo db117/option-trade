@@ -235,12 +235,19 @@
                         <template
                                 v-if="position.option_type && greekFields.some(field => position.quote?.[field.key] != null)">
                             <dl class="greeks">
+                                <div v-if="position.quote.iv != null">
+                                    <dt>IV</dt>
+                                    <dd>{{ percentage(position.quote.iv) }}</dd>
+                                </div>
                                 <div v-for="field in greekFields" :key="field.key">
                                     <dt>{{ field.label }}</dt>
                                     <dd>{{ quoteNumber(position.quote[field.key]) }}</dd>
                                 </div>
                             </dl>
-                            <small v-if="position.quote_mode === 'live' || position.quote_source === 'OpenCTP'">新浪财经快照</small>
+                            <small v-if="position.greeks_rate_date">
+                              本地计算 · {{ position.greeks_model }} · {{ {live: '盘中', latest: '收盘', replay: '回放'}[position.quote_mode] }} · 利率 {{ position.greeks_rate_date }}
+                            </small>
+                            <small v-else-if="position.quote_mode === 'live' || position.quote_source === 'OpenCTP'">新浪财经快照</small>
                         </template>
                         <span v-else>{{ position.option_type ? '暂无数据' : '—' }}</span>
                     </td>

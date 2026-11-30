@@ -1,10 +1,12 @@
 import logging
 import math
 import sys
+from collections.abc import Callable, Set
 from dataclasses import dataclass
 from importlib import import_module
 from tempfile import TemporaryDirectory
 from threading import Event, Lock, Thread
+from typing import Any
 
 
 logger = logging.getLogger(__name__)
@@ -22,15 +24,19 @@ class Quote:
     gamma: float | None = None
     theta: float | None = None
     vega: float | None = None
+    close: float | None = None
+    iv: float | None = None
 
 
-def valid_price(value):
+def valid_price(value: float) -> float | None:
     # 将非正数、非有限值和 SDK 的最大浮点数占位视为缺价。
     return value if math.isfinite(value) and 0 < value < sys.float_info.max else None
 
 
 class CtpReplay:
-    def __init__(self, source, front, sdk_module, *, encode_symbols=False, broker_id="9999"):
+    def __init__(
+        self, source: str, front: str, sdk_module: str, *, encode_symbols: bool = False, broker_id: str = "9999",
+    ) -> None:
         # 保存行情前置与 SDK 配置，准备订阅状态和采集线程。
         self._source = source
         self._front = front
@@ -39,43 +45,43 @@ class CtpReplay:
         self._broker_id = broker_id
         self._lock = Lock()
         self._stop = Event()
-        self._desired = set()
-        self._rejected = set()
-        self._quotes = {}
+        self._desired: set[str] = set()
+        self._rejected: set[str] = set()
+        self._quotes: dict[str, Quote] = {}
         self._status = "connecting"
         self._session = 0
         self._worker = Thread(target=self._run, name=f"{source}-replay", daemon=True)
 
-    def start(self):
+    def start(self) -> None:
         # 启动后台线程，由它加载 SDK 并连接行情前置。
         self._worker.start()
 
-    def close(self):
+    def close(self) -> None:
         # 通知后台线程退出并等待它释放 CTP 行情连接。
         self._stop.set()
         self._worker.join()
 
-    def subscribe(self, instruments):
+    def subscribe(self, instruments: Set[str]) -> None:
         # 更新目标订阅集合并移除已取消订阅的报价。后台线程负责向行情前置提交变化。
         with self._lock:
             self._desired = set(instruments)
             self._rejected.intersection_update(instruments)
             self._quotes = {code: quote for code, quote in self._quotes.items() if code in instruments}
 
-    def snapshot(self):
+    def snapshot(self) -> tuple[str, dict[str, Quote]]:
         # 在锁内复制报价。已连接但部分合约被拒绝订阅时，返回订阅异常状态。
         with self._lock:
             status = "subscription_error" if self._status == "connected" and self._rejected else self._status
             return status, self._quotes.copy()
 
-    def _connection(self, status):
+    def _connection(self, status: str) -> None:
         # 切换连接状态并更新会话编号，让订阅同步循环识别出重连。
         with self._lock:
             self._status = status
             self._session += 1
             self._rejected.clear()
 
-    def _run(self):
+    def _run(self) -> None:
         # 初始化 CTP 行情接口、注册回调并维护订阅，后台线程退出时释放接口。
         try:
             sdk = import_module(self._sdk_module)
@@ -84,8 +90,9 @@ class CtpReplay:
                 api = sdk.CThostFtdcMdApi.CreateFtdcMdApi(directory + "/")
                 replay = self
 
-                class Spi(sdk.CThostFtdcMdSpi):
-                    def OnFrontConnected(self):
+                # SWIG 根据运行时导入的模块提供回调基类，类型检查器无法静态解析它。
+                class Spi(sdk.CThostFtdcMdSpi):  # type: ignore[name-defined, misc]
+                    def OnFrontConnected(self) -> None:
                         # 行情前置连通后，提交只读行情登录请求。
                         login = sdk.CThostFtdcReqUserLoginField()
                         login.BrokerID = replay._broker_id
@@ -93,18 +100,18 @@ class CtpReplay:
                         if api.ReqUserLogin(login, 1):
                             replay._connection("error")
 
-                    def OnRspUserLogin(self, login, info, request_id, is_last):
+                    def OnRspUserLogin(self, login: Any, info: Any, request_id: int, is_last: bool) -> None:
                         # 处理登录回报。收到最后一条且登录有效时，允许后台线程发送订阅。
                         if info is not None and info.ErrorID:
                             replay._connection("error")
                         elif is_last:
                             replay._connection("connected" if login is not None else "error")
 
-                    def OnFrontDisconnected(self, reason):
+                    def OnFrontDisconnected(self, reason: int) -> None:
                         # 把连接标记为已断开，继续保留最后收到的有效报价。
                         replay._connection("disconnected")
 
-                    def OnRspSubMarketData(self, instrument, info, request_id, is_last):
+                    def OnRspSubMarketData(self, instrument: Any, info: Any, request_id: int, is_last: bool) -> None:
                         # 记录仍在目标订阅集合内、且被前置拒绝的合约代码。
                         if instrument is None or info is None or not info.ErrorID:
                             return
@@ -114,7 +121,7 @@ class CtpReplay:
                             if code in replay._desired:
                                 replay._rejected.add(code)
 
-                    def OnRtnDepthMarketData(self, tick):
+                    def OnRtnDepthMarketData(self, tick: Any) -> None:
                         # 把 SDK 报价转为统一字段，只缓存仍需订阅的合约，并清除它之前的订阅拒绝记录。
                         if tick is None:
                             return
@@ -142,17 +149,17 @@ class CtpReplay:
             logger.exception("%s replay stopped", self._source)
             self._connection("error")
 
-    def _change_subscription(self, operation, instruments):
+    def _change_subscription(self, operation: Callable[..., int], instruments: Set[str]) -> int:
         # OpenCTP TTS 的封装接收字节串和数量，期货 CTP 封装直接接收字符串列表。
         codes = sorted(instruments)
         if self._encode_symbols:
             return operation([code.encode("utf-8") for code in codes], len(codes))
         return operation(codes)
 
-    def _sync_subscriptions(self, api):
+    def _sync_subscriptions(self, api: Any) -> None:
         # 比较目标集合与当前会话已订阅的代码，分别提交新增和取消订阅。
         session = None
-        subscribed = set()
+        subscribed: set[str] = set()
         while not self._stop.wait(0.2):
             with self._lock:
                 if self._status != "connected":

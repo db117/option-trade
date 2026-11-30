@@ -15,6 +15,7 @@ class PositionForValuation:
     is_option: bool
     quote: Quote | None
     underlying_quote: Quote | None
+    underlying_mark: float | None = None
 
 
 @dataclass(frozen=True)
@@ -55,11 +56,16 @@ def _gross_position_exposure(
         return abs(mark * units) if mark is not None else None
     quote = position.quote
     underlying = position.underlying_quote
-    if (quote is None or quote.delta is None or underlying is None or underlying.last is None
-            or quote.action_day != underlying.action_day):
+    if quote is None or quote.delta is None:
         return None
+    # 优先沿用本地模型计算 Delta 时的标的价。仅有外部 Delta 时，核对报价自然日后使用标的最近价。
+    underlying_mark = position.underlying_mark
+    if underlying_mark is None:
+        if underlying is None or underlying.last is None or quote.action_day != underlying.action_day:
+            return None
+        underlying_mark = underlying.last
     # 总敞口按持仓取绝对值后汇总，多空仓位不抵消。
-    return abs(Decimal(str(quote.delta)) * Decimal(str(underlying.last)) * units)
+    return abs(Decimal(str(quote.delta)) * Decimal(str(underlying_mark)) * units)
 
 
 def value_account(
@@ -71,6 +77,7 @@ def value_account(
     exposures = []
     for position in positions:
         mark, mark_source = _mark(position.quote, quote_mode)
+        # 模型和报价使用合约标的单位，手数乘合约乘数后才得到持仓对应的实际单位数。
         units = position.quantity * position.multiplier
         pnl = None
         if mark is not None:
