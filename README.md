@@ -4,6 +4,8 @@
 
 完整产品需求及技术决策参见 [V1 规格](docs/spec.md)。
 
+代码模块、行情路由及端到端流程参见 [技术架构图](docs/architecture.md)。
+
 ## 启动看板
 
 ```bash
