@@ -1,9 +1,11 @@
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Literal
 
 from dashboard.market import Quote
+
+UnderlyingMetric = Literal["delta", "gamma", "theta", "vega", "strike_delta"]
 
 
 @dataclass(frozen=True)
@@ -16,6 +18,48 @@ class PositionForValuation:
     quote: Quote | None
     underlying_quote: Quote | None
     underlying_mark: float | None = None
+    strike: float | None = None
+
+    @property
+    def signed_quantity(self) -> int:
+        return self.quantity if self.side == "long" else -self.quantity
+
+    @property
+    def signed_units(self) -> int:
+        return self.signed_quantity * self.multiplier
+
+
+@dataclass(frozen=True)
+class GreekExposure:
+    value: Decimal | None
+    covered_count: int
+
+
+def sum_position_greeks(positions: Sequence[PositionForValuation]) -> dict[UnderlyingMetric, GreekExposure]:
+    values: dict[UnderlyingMetric, list[Decimal]] = {
+        "delta": [], "gamma": [], "theta": [], "vega": [], "strike_delta": [],
+    }
+    for position in positions:
+        quote = position.quote
+        if quote is None:
+            continue
+        if quote.delta is not None:
+            delta = Decimal(str(quote.delta)) * position.signed_quantity
+            values["delta"].append(delta)
+            if position.strike is not None:
+                values["strike_delta"].append(Decimal(str(position.strike)) * delta * position.multiplier)
+        for field, scale in (
+            ("gamma", position.signed_quantity),
+            ("theta", position.signed_units),
+            ("vega", position.signed_units),
+        ):
+            greek = getattr(quote, field)
+            if greek is not None:
+                values[field].append(Decimal(str(greek)) * scale)
+    return {
+        field: GreekExposure(sum(legs, Decimal(0)) if len(legs) == len(positions) else None, len(legs))
+        for field, legs in values.items()
+    }
 
 
 @dataclass(frozen=True)
@@ -78,15 +122,14 @@ def value_account(
     for position in positions:
         mark, mark_source = _mark(position.quote, quote_mode)
         # 模型和报价使用合约标的单位，手数乘合约乘数后才得到持仓对应的实际单位数。
-        units = position.quantity * position.multiplier
+        units = position.signed_units
         pnl = None
         if mark is not None:
-            direction = 1 if position.side == "long" else -1
-            pnl = direction * units * (mark - position.entry_price)
+            pnl = units * (mark - position.entry_price)
             pnl_values.append(pnl)
         valued_positions.append(PositionValuation(mark, mark_source, pnl))
 
-        exposure = _gross_position_exposure(position, mark, units)
+        exposure = _gross_position_exposure(position, mark, abs(units))
         if exposure is not None:
             exposures.append(exposure)
 

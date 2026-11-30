@@ -28,7 +28,7 @@ from dashboard.market_routing import (
 )
 from dashboard.rates import ChinaBondRates
 from dashboard.snapshots import OpenCTPSnapshots, SinaSnapshots
-from dashboard.valuation import PositionForValuation, value_account
+from dashboard.valuation import PositionForValuation, UnderlyingMetric, sum_position_greeks, value_account
 
 PositionID = Annotated[int, Path(gt=0, le=2**63 - 1)]
 Symbol = Annotated[str, Query(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9_+-]+$")]
@@ -121,11 +121,30 @@ class DashboardSummary(TypedDict):
     leverage_covered_count: int
 
 
+class DashboardGreekExposure(TypedDict):
+    value: str | None
+    covered_count: int
+
+
+class DashboardGreeksGroup(TypedDict):
+    exchange: str
+    code: str
+    name: str
+    position_count: int
+    metrics: dict[UnderlyingMetric, DashboardGreekExposure]
+
+
+class DashboardUnderlyingGreeks(TypedDict):
+    groups: list[DashboardGreeksGroup]
+    unidentified_count: int
+
+
 class DashboardResponse(TypedDict):
     contract: dict[str, str | int | float | bool | None]
     capital: str | None
     market: DashboardMarket
     summary: DashboardSummary
+    underlying_greeks: DashboardUnderlyingGreeks
     positions: list[DashboardPosition]
 
 
@@ -188,7 +207,11 @@ def create_app(
                     side TEXT NOT NULL, quantity INTEGER NOT NULL, entry_price TEXT NOT NULL
                 );
             """)
-        await run_in_threadpool(contract_catalog.initialize)
+            has_replay_position = database.execute(
+                "SELECT 1 FROM positions WHERE exchange = ? AND instrument = ? LIMIT 1",
+                (SILVER_REPLAY.exchange, SILVER_REPLAY.instrument),
+            ).fetchone() is not None
+        await run_in_threadpool(contract_catalog.initialize, has_replay_position=has_replay_position)
         if rates is not None:
             await run_in_threadpool(contract_catalog.repair_index_underlyings)
         update_subscriptions()
@@ -212,7 +235,12 @@ def create_app(
             capital_row = database.execute("SELECT capital FROM account WHERE id = 1").fetchone()
             positions = database.execute("""
                 SELECT p.*, c.product, c.name, c.month, c.expiry, c.underlying, c.multiplier,
-                       c.option_type, c.strike
+                       c.option_type, c.strike,
+                       (SELECT u.product FROM contracts AS u
+                        WHERE u.exchange = c.exchange AND u.instrument = c.underlying COLLATE NOCASE
+                          AND u.option_type = ''
+                        ORDER BY (u.instrument = c.underlying) DESC, u.catalog_imported DESC, u.instrument
+                        LIMIT 1) AS futures_product
                 FROM positions AS p JOIN contracts AS c USING (exchange, instrument)
                 ORDER BY p.id
             """).fetchall()
@@ -220,6 +248,8 @@ def create_app(
         market_snapshot = market_router.snapshot(position_instruments(position) for position in positions)
         rows: list[DashboardPosition] = []
         valuation_positions = []
+        greek_groups: dict[tuple[str, str], tuple[str, list[PositionForValuation]]] = {}
+        unidentified_count = 0
         for position, quotes in zip(positions, market_snapshot.positions, strict=True):
             quote = quotes.quote
             underlying_quote = quotes.underlying_quote
@@ -247,7 +277,7 @@ def create_app(
                         # 持仓敞口使用求 Delta 时的标的价格，利率日期用于页面追溯。
                         rate_day = interest.curve_date.isoformat()
                         pricing_spot = pricing.underlying_price
-            valuation_positions.append(PositionForValuation(
+            valuation_position = PositionForValuation(
                 side=position["side"],
                 quantity=position["quantity"],
                 multiplier=position["multiplier"],
@@ -256,12 +286,25 @@ def create_app(
                 quote=quote,
                 underlying_quote=underlying_quote,
                 underlying_mark=pricing_spot,
-            ))
+                strike=position["strike"],
+            )
+            valuation_positions.append(valuation_position)
+            position_data = dict(position)
+            futures_product = position_data.pop("futures_product")
             product = picker_product(position)
+            exchange = position["exchange"]
+            if valuation_position.is_option:
+                group = contract_catalog.greeks_underlying(exchange, position["underlying"], product, futures_product)
+                if group is None:
+                    unidentified_count += 1
+                else:
+                    code, name = group
+                    _, legs = greek_groups.setdefault((exchange, code), (name, []))
+                    legs.append(valuation_position)
             rows.append(cast(DashboardPosition, {
-                **dict(position),
+                **position_data,
                 "product": product,
-                "product_name": contract_catalog.product_name(position["exchange"], product),
+                "product_name": contract_catalog.product_name(exchange, product),
                 "replay_supported": quotes.source is not None,
                 "quote_source": quotes.source if quote else None,
                 "underlying_source": quotes.underlying_source,
@@ -278,6 +321,19 @@ def create_app(
             row["mark"] = amount(valued.mark)
             row["mark_source"] = valued.mark_source
             row["pnl"] = amount(valued.pnl)
+        greeks_by_underlying: list[DashboardGreeksGroup] = [
+            {
+                "exchange": exchange,
+                "code": code,
+                "name": name,
+                "position_count": len(legs),
+                "metrics": {
+                    field: {"value": amount(exposure.value), "covered_count": exposure.covered_count}
+                    for field, exposure in sum_position_greeks(legs).items()
+                },
+            }
+            for (exchange, code), (name, legs) in sorted(greek_groups.items())
+        ]
         return {
             "contract": asdict(SILVER_REPLAY),
             "capital": capital,
@@ -297,6 +353,7 @@ def create_app(
                 "gross_leverage": amount(valuation.gross_leverage),
                 "leverage_covered_count": valuation.leverage_covered_count,
             },
+            "underlying_greeks": {"groups": greeks_by_underlying, "unidentified_count": unidentified_count},
             "positions": rows,
         }
 

@@ -253,6 +253,19 @@ class GreeksTest(unittest.TestCase):
                 years = (datetime(2026, 12, 23, 15, tzinfo=CHINA) - datetime(2026, 11, 30, 14, 41, 21, tzinfo=CHINA)).total_seconds() / (365 * 86400)
                 expected = european_greeks(2.97, 2.95, years, 0.012, 0.045, "1")
                 self.assertAlmostEqual(row["quote"]["iv"], expected.iv)
+                group, = state["underlying_greeks"]["groups"]
+                self.assertEqual((group["exchange"], group["code"]), ("SSE", SPOT))
+                expected_exposures = {
+                    "delta": -expected.delta,
+                    "gamma": -expected.gamma,
+                    "theta": -10000 * expected.theta,
+                    "vega": -10000 * expected.vega,
+                    "strike_delta": -2.95 * expected.delta * 10000,
+                }
+                for field, value in expected_exposures.items():
+                    exposure = group["metrics"][field]
+                    self.assertEqual(exposure["covered_count"], 1)
+                    self.assertAlmostEqual(float(exposure["value"]), value)
                 self.assertAlmostEqual(float(state["summary"]["gross_exposure"]), abs(expected.delta) * 2.97 * 10000)
 
                 market.quotes[SPOT] = replace(spot, time="14:40:00")

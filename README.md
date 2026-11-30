@@ -23,7 +23,7 @@ Greeks 按标的类型本地计算。ETF 和股指现货期权用零分红 Black
 
 开发时可设置 `DASHBOARD_QUOTE_MODE=replay` 再启动容器。回放模式使用 SimNow 期货行情及 OpenCTP TTS ETF 行情，并在页面明确标记。
 
-在 Python 3.11 环境中可运行确定性接口测试，测试使用可控行情。
+接口测试使用可控行情。直接运行测试时，使用 Python 3.11 和下方所列的 SQLite 版本。
 
 ```bash
 python -m pip install -r requirements-dashboard.txt httpx2
@@ -34,6 +34,7 @@ python -m unittest discover -s tests -v
 
 - Docker，容器平台 `linux/amd64`（Apple Silicon 可通过 Docker 的 x86_64 转译运行）
 - Python 3.11 / Debian Bookworm
+- 看板容器的 Python `sqlite3` 使用 SQLite 3.54.1
 - `ctp-python`、`openctp-tts`、`openctp-ctpopt`，分别用于期货期权、开发回放、股票期权行情接入
 
 无需在 Mac 原生安装 CTP SDK。构建统一容器：

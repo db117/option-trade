@@ -66,7 +66,51 @@
           </form>
         </section>
 
-        <section class="panel holdings" aria-labelledby="holdings-heading">
+          <section v-if="state" class="panel greeks-summary" aria-labelledby="greeks-heading">
+              <div class="section-heading">
+                  <h2 id="greeks-heading">标的 Greeks</h2>
+                  <small v-if="state.underlying_greeks.groups.length">商品 Gamma 按各月标的同步变动 1
+                      个报价单位计算</small>
+              </div>
+              <div v-if="state.underlying_greeks.groups.length" class="table-wrap">
+                  <table aria-labelledby="greeks-heading">
+                      <thead>
+                      <tr>
+                          <th scope="col">标的</th>
+                          <th v-for="field in greekSummaryFields" :key="field.key" scope="col">
+                              {{ field.label }}<small>{{ field.unit }}</small>
+                          </th>
+                      </tr>
+                      </thead>
+                      <tbody>
+                      <tr v-for="group in state.underlying_greeks.groups" :key="group.exchange + ':' + group.code">
+                          <th scope="row">
+                              {{ group.name }}
+                              <small>{{ group.exchange }}
+                                  <template v-if="group.name !== group.code"> · {{ group.code }}</template>
+                              </small>
+                          </th>
+                          <td v-for="field in greekSummaryFields" :key="field.key">
+                              <template v-if="group.metrics[field.key].value === null">
+                                  — <small>{{ group.metrics[field.key].covered_count }} / {{ group.position_count }}
+                                  笔</small>
+                              </template>
+                              <template v-else>{{
+                                      greekExposureNumber(group.metrics[field.key].value, field.key)
+                                  }}
+                              </template>
+                          </td>
+                      </tr>
+                      </tbody>
+                  </table>
+              </div>
+              <p v-if="state.underlying_greeks.unidentified_count" class="greeks-notice" role="status">
+                  有 {{ state.underlying_greeks.unidentified_count }} 笔期权无法识别标的
+              </p>
+              <p v-else-if="!state.underlying_greeks.groups.length" class="empty">暂无期权持仓</p>
+          </section>
+
+          <section class="panel holdings" aria-labelledby="holdings-heading">
           <div class="section-heading">
             <h2 id="holdings-heading">当前持仓</h2>
             <button class="primary" :disabled="!state || saving" @click="editPosition()">录入持仓</button>

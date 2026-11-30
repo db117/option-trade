@@ -72,7 +72,11 @@ button:disabled { cursor: default; opacity: .55; }
 .primary:hover { background: #0a463b; }
 .text-button { border: 0; padding: 3px 0; }
 button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid #147969; outline-offset: 2px; }
-.table-wrap { overflow-x: auto; }
+
+.table-wrap {
+    position: relative;
+    overflow-x: auto;
+}
 table { width: 100%; border-collapse: collapse; text-align: left; font-size: 14px; }
 th { background: #eaf2ed; color: #2e4841; font-weight: 650; }
 td, th { padding: 13px 14px; white-space: nowrap; }
@@ -80,6 +84,31 @@ td:first-child, th:first-child { padding-left: 22px; }
 td:last-child, th:last-child { padding-right: 22px; }
 tbody tr + tr { border-top: 1px solid var(--border); }
 td small { display: block; margin-top: 5px; }
+
+.greeks-summary .section-heading {
+    flex-wrap: wrap;
+}
+
+.greeks-summary th small {
+    display: block;
+    margin-top: 4px;
+    font-weight: 400;
+}
+
+.greeks-summary th[scope="row"] {
+    background: transparent;
+}
+
+.greeks-summary th:not(:first-child), .greeks-summary td {
+    text-align: right;
+}
+
+.greeks-notice {
+    padding: 12px 22px;
+    color: var(--quiet);
+    font-size: 13px;
+    border-top: 1px solid var(--border);
+}
 
 .greeks {
   display: grid;

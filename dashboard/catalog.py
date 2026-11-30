@@ -42,7 +42,7 @@ WEEK = 7 * 24 * 60 * 60
 RETRY_DELAY = 60
 _request_lock = Lock()
 _request_times: deque[float] = deque()
-FUTURES_CODE = re.compile(r"^[A-Za-z]+([0-9]{1,2})([0-9]{2})$")
+FUTURES_CODE = re.compile(r"^([A-Za-z]+)([0-9]{1,2})([0-9]{2})$")
 _CONTRACT_FIELDS = "exchange, instrument, product, name, month, expiry, underlying, multiplier, option_type, strike"
 _INSERT_CONTRACT = f"""INSERT INTO contracts ({_CONTRACT_FIELDS}, catalog_imported, listed, price_tick)
     VALUES (:exchange, :instrument, :product, :name, :month, :expiry,
@@ -132,7 +132,7 @@ def contract_month(year: int, month: int, expiry: str, underlying: str) -> str:
     # 标的代码中的年份可能缩写为一位或两位，用交割年选出最接近的完整年份。
     match = FUTURES_CODE.fullmatch(underlying)
     if match and year >= 1900:
-        year_digits, month_digits = match.groups()
+        _, year_digits, month_digits = match.groups()
         underlying_month = int(month_digits)
         if 1 <= underlying_month <= 12:
             period = 10 ** len(year_digits)
@@ -202,7 +202,7 @@ class ContractCatalog:
         self._retry_at: dict[str, float] = {}
         self._worker: ThreadPoolExecutor
 
-    def initialize(self) -> None:
+    def initialize(self, *, has_replay_position: bool = False) -> None:
         # 仅初始化本地目录。远程合约同步由实际查询触发。
         self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="openctp-catalog")
         self._jobs.clear()
@@ -287,6 +287,10 @@ class ContractCatalog:
                                    AND instrument = ?
                                    AND catalog_imported = 0
                                  """, (SILVER_REPLAY.exchange, SILVER_REPLAY.instrument))
+                if has_replay_position:
+                    database.execute(_INSERT_CONTRACT + " ON CONFLICT(exchange, instrument) DO NOTHING", {
+                        **asdict(SILVER_REPLAY), "listed": 0, "catalog_imported": 0,
+                    })
             database.executemany(_INSERT_CONTRACT + " ON CONFLICT(exchange, instrument) DO NOTHING", (
                 {**asdict(Contract(exchange, product, product.removesuffix("_spot"), name, "", "", "", 1, "", None)),
                  "catalog_imported": 0}
@@ -362,6 +366,41 @@ class ContractCatalog:
         if exchange in SECURITIES_EXCHANGES:
             return PRODUCTS[exchange].get(product, f"{product} ETF期权")
         return self.product_names(exchange).get(product) or PRODUCTS[exchange].get(product)
+
+    def greeks_underlying(
+        self, exchange: str, underlying: str, option_product: str, futures_product: str | None,
+    ) -> tuple[str, str] | None:
+        if exchange in SECURITIES_EXCHANGES:
+            if not underlying.isdecimal() or len(underlying) != 6:
+                return None
+            name = self.product_name(exchange, underlying) or underlying
+            return underlying, name.removesuffix("期权").strip()
+        if exchange == "CFFEX":
+            if not underlying.isdecimal():
+                return None
+            name = self.product_name(exchange, option_product) or underlying
+            return underlying, name.removesuffix("股指期权").removesuffix("指数期权")
+        if not futures_product:
+            # 回放和旧目录可能只有持仓期权，通过期货品种目录验证标的代码前缀。
+            match = FUTURES_CODE.fullmatch(underlying)
+            if not match or not 1 <= int(match[3]) <= 12:
+                return None
+            root = match[1].casefold()
+            futures_product = next((
+                code
+                for row in self._metadata.get("products", ())
+                if row["ExchangeID"] == exchange and row.get("ProductClass") == "1"
+                and isinstance((code := row.get("ProductID")), str) and code.casefold() == root
+            ), None)
+            if not futures_product:
+                futures_product = next((
+                    code for code, name in PRODUCTS[exchange].items()
+                    if code.casefold() == root and not name.endswith("期权")
+                ), None)
+            if not futures_product:
+                return None
+        name = self.product_name(exchange, futures_product) or futures_product.upper()
+        return futures_product.upper(), name
 
     def trading_sessions(self, exchange: str, product: str) -> list[tuple[time, time]]:
         # 只从本地基础资料读取交易时段，保留跨午夜的起止时间供行情路由判断。
@@ -450,7 +489,8 @@ class ContractCatalog:
             if product is None:
                 products = [row["product"] for row in database.execute("""
                     SELECT DISTINCT c.product FROM contracts AS c JOIN positions USING (exchange, instrument)
-                    WHERE c.exchange = 'CFFEX' AND c.option_type != '' AND c.underlying GLOB '*[^0-9]*'
+                    WHERE c.exchange = 'CFFEX' AND c.option_type != ''
+                      AND (c.underlying = '' OR c.underlying GLOB '*[^0-9]*')
                 """)]
             else:
                 products = [product]
@@ -461,7 +501,7 @@ class ContractCatalog:
             database.executemany("""
                 UPDATE contracts SET underlying = ?
                 WHERE exchange = 'CFFEX' AND product = ? AND option_type != ''
-                  AND underlying GLOB '*[^0-9]*'
+                  AND (underlying = '' OR underlying GLOB '*[^0-9]*')
             """, [(codes[p], p) for p in products if p in codes])
 
     def _fetch_exchange(self, exchange: str) -> list[Contract]:

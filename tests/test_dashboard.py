@@ -11,7 +11,7 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from dashboard.app import create_app
-from dashboard.catalog import WEEK, CatalogUnavailable, ContractCatalog
+from dashboard.catalog import WEEK, CatalogUnavailable, Contract, ContractCatalog
 from dashboard.database import connection
 from dashboard.market import Quote
 from dashboard.market_routing import FOUNDER_SOURCE, NANHUA_SOURCE, MarketRouter, PositionInstruments
@@ -148,6 +148,8 @@ class DashboardTest(unittest.TestCase):
                 position, = client.get("/api/dashboard").json()["positions"]
                 self.assertEqual((position["product"], position["quantity"], position["pnl"]),
                                  ("510050_spot", 100, "10"))
+                self.assertEqual(client.get("/api/dashboard").json()["underlying_greeks"],
+                                 {"groups": [], "unidentified_count": 0})
 
     def test_index_uses_a_new_script_url_when_app_js_changes(self):
         with TemporaryDirectory() as directory:
@@ -190,6 +192,95 @@ class DashboardTest(unittest.TestCase):
                     self.assertEqual(summary["gross_exposure"], "247500")
                     self.assertEqual(summary["estimated_equity"], "100000")
                     self.assertEqual(summary["gross_leverage"], "2.475")
+
+    def test_commodity_greeks_net_across_underlying_months_with_per_metric_coverage(self):
+        quote = Quote("20261127", "20261127", "15:00:00", 105, 104, 106, delta=0.5, gamma=0.02, theta=-2, vega=0.1)
+        market = Replay({
+            "ag2701C9700": quote,
+            "ag2702P9800": replace(quote, delta=-0.25, theta=None, vega=0.3),
+            "ag2703C9800": quote,
+            "AG2702": quote,
+        })
+        with TemporaryDirectory() as directory:
+            database = Path(directory) / "account.sqlite3"
+            catalog = ContractCatalog(database)
+            with TestClient(create_app(database, market, catalog=catalog)) as client:
+                catalog._import_exchange("SHFE", [
+                    Contract("SHFE", "ag_o", "ag2702P9800", "ag2702P9800", "2027-02", "2027-01-20",
+                             "ag2702", 10, "2", 9800),
+                    Contract("SHFE", "ag_o", "ag2703C9800", "ag2703C9800", "2027-03", "2027-02-20",
+                             "unknown2703", 15, "1", 9800),
+                    Contract("SHFE", "ag", "AG2702", "AG2702", "2027-02", "2027-02-18",
+                             "", 15, "", None),
+                    Contract("SHFE", "ag", "ag2701", "ag2701", "2027-01", "2027-01-15",
+                             "", 15, "", None),
+                    Contract("SHFE", "au", "AG2701", "AG2701", "2027-01", "2027-01-15",
+                             "", 15, "", None),
+                ])
+                position = {"exchange": "SHFE", "instrument": "ag2701C9700",
+                            "side": "long", "quantity": 2, "entry_price": "100"}
+                for holding in (
+                    position,
+                    {**position, "instrument": "ag2702P9800", "side": "short", "quantity": 3},
+                    {**position, "instrument": "ag2703C9800"},
+                    {**position, "instrument": "AG2702"},
+                ):
+                    response = client.post("/api/positions", json=holding)
+                    self.assertEqual(response.status_code, 201)
+                    if holding["instrument"] == "ag2702P9800":
+                        second_leg = response.json()["id"]
+
+                state = client.get("/api/dashboard").json()
+                self.assertEqual(len(state["positions"]), 4)
+                aggregates = state["underlying_greeks"]
+                self.assertEqual(aggregates, {
+                    "unidentified_count": 1,
+                    "groups": [{
+                        "exchange": "SHFE", "code": "AG", "name": "白银", "position_count": 2,
+                        "metrics": {
+                            "delta": {"value": "1.75", "covered_count": 2},
+                            "gamma": {"value": "-0.02", "covered_count": 2},
+                            "theta": {"value": None, "covered_count": 1},
+                            "vega": {"value": "-6", "covered_count": 2},
+                            "strike_delta": {"value": "219000", "covered_count": 2},
+                        },
+                    }],
+                })
+                with client.websocket_connect("/ws") as stream:
+                    self.assertEqual(stream.receive_json()["underlying_greeks"], aggregates)
+                    self.assertEqual(client.delete(f"/api/positions/{second_leg}").status_code, 204)
+                    group, = stream.receive_json()["underlying_greeks"]["groups"]
+                    self.assertEqual(group["position_count"], 1)
+                    self.assertEqual(group["metrics"]["gamma"], {"value": "0.04", "covered_count": 1})
+                    self.assertEqual(group["metrics"]["theta"], {"value": "-60", "covered_count": 1})
+                    self.assertEqual(group["metrics"]["strike_delta"], {"value": "145500", "covered_count": 1})
+                with connection(database) as stored:
+                    stored.execute("UPDATE contracts SET strike = NULL WHERE instrument = ?", (position["instrument"],))
+                group, = client.get("/api/dashboard").json()["underlying_greeks"]["groups"]
+                self.assertEqual(group["metrics"]["delta"], {"value": "1", "covered_count": 1})
+                self.assertEqual(group["metrics"]["strike_delta"], {"value": None, "covered_count": 0})
+
+    def test_legacy_replay_position_without_catalog_remains_in_latest_dashboard(self):
+        with TemporaryDirectory() as directory:
+            database = Path(directory) / "account.sqlite3"
+            with connection(database) as stored:
+                stored.executescript("""
+                    CREATE TABLE positions (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT, exchange TEXT NOT NULL, instrument TEXT NOT NULL,
+                        side TEXT NOT NULL, quantity INTEGER NOT NULL, entry_price TEXT NOT NULL
+                    );
+                    INSERT INTO positions VALUES (1, 'SHFE', 'ag2701C9700', 'long', 1, '100');
+                """)
+            catalog = ContractCatalog(database, seed_replay=False)
+            app = create_app(database, Replay({}), catalog=catalog, quote_mode="latest")
+            with TestClient(app) as client:
+                state = client.get("/api/dashboard").json()
+                holding, = state["positions"]
+                group, = state["underlying_greeks"]["groups"]
+                self.assertEqual(holding["instrument"], "ag2701C9700")
+                self.assertEqual(group["code"], "AG")
+                self.assertEqual(group["metrics"]["delta"], {"value": None, "covered_count": 0})
+                self.assertFalse(catalog.find("SHFE", holding["instrument"]).contract.listed)
 
     def test_latest_quote_uses_last_trade_if_bid_or_ask_is_missing(self):
         # 验证快照缺少一侧盘口时仍能按最近成交价估值，且响应标明价格来源。
@@ -297,6 +388,8 @@ class DashboardTest(unittest.TestCase):
                         "source": source, "market": "期货／股指", "mode": mode, "status": "connected",
                     }])
                     holding = state["positions"][0]
+                    group, = state["underlying_greeks"]["groups"]
+                    self.assertEqual((group["exchange"], group["code"]), ("CFFEX", "000300"))
                     self.assertEqual(holding["quote_source"], source)
                     self.assertEqual(holding["quote"]["last"], 100)
                     underlying = holding["underlying_quote"]

@@ -2,13 +2,15 @@ import {computed, createApp, onMounted, onUnmounted, ref} from "./vue.js";
 
 const currency = new Intl.NumberFormat("zh-CN", { style: "currency", currency: "CNY" });
 const decimal = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 5 });
+const integer = new Intl.NumberFormat("zh-CN", {maximumFractionDigits: 0});
 const leverage = new Intl.NumberFormat("zh-CN", {maximumFractionDigits: 2});
 const greekFields = [
-  {label: "Delta", key: "delta"},
-  {label: "Gamma", key: "gamma"},
-  {label: "Theta", key: "theta"},
-  {label: "Vega", key: "vega"},
+    {label: "Delta", key: "delta", unit: "按多空手数加总"},
+    {label: "Gamma", key: "gamma", unit: "Delta 变化 / 报价单位"},
+    {label: "Theta", key: "theta", unit: "元 / 日"},
+    {label: "Vega", key: "vega", unit: "元 / 波动率百分点"},
 ];
+const greekSummaryFields = [...greekFields, {label: "金额（元）", key: "strike_delta", unit: "行权价 × Delta × 乘数"}];
 const optionTypes = {"1": "Call", "2": "Put"};
 const percent = new Intl.NumberFormat("zh-CN", { style: "percent", maximumFractionDigits: 2 });
 const statuses = {
@@ -352,7 +354,14 @@ createApp({
       percentage: (value) => value == null ? "—" : percent.format(value),
       // 用看板统一的小数精度显示行情数值。
       quoteNumber: (value) => value == null ? "—" : decimal.format(value),
-      greekFields,
+        greekExposureNumber: (value, field) => {
+            const number = Number(value);
+            if (field !== "delta") return Math.abs(number) < 0.5 ? "0" : integer.format(number);
+            return number !== 0 && Math.abs(number) < 0.00001
+                ? number.toExponential(2)
+                : decimal.format(number);
+        },
+        greekFields, greekSummaryFields,
       // 显示总持仓杠杆率的倍数。
       leverageNumber: (value) => value == null ? "—" : `${leverage.format(value)} 倍`,
       // 按浮盈正负选择样式，零值和缺失值使用默认样式。
