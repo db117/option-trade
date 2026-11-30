@@ -30,12 +30,13 @@ def valid_price(value):
 
 
 class CtpReplay:
-    def __init__(self, source, front, sdk_module, *, encode_symbols=False):
+    def __init__(self, source, front, sdk_module, *, encode_symbols=False, broker_id="9999"):
         # 保存行情前置与 SDK 配置，准备订阅状态和采集线程。
         self._source = source
         self._front = front
         self._sdk_module = sdk_module
         self._encode_symbols = encode_symbols
+        self._broker_id = broker_id
         self._lock = Lock()
         self._stop = Event()
         self._desired = set()
@@ -85,9 +86,9 @@ class CtpReplay:
 
                 class Spi(sdk.CThostFtdcMdSpi):
                     def OnFrontConnected(self):
-                        # 行情前置连通后，提交回放使用的 BrokerID 登录请求。
+                        # 行情前置连通后，提交只读行情登录请求。
                         login = sdk.CThostFtdcReqUserLoginField()
-                        login.BrokerID = "9999"
+                        login.BrokerID = replay._broker_id
                         replay._connection("connecting")
                         if api.ReqUserLogin(login, 1):
                             replay._connection("error")

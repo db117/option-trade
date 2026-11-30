@@ -16,7 +16,9 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from dashboard.catalog import EXCHANGES, SILVER_REPLAY, ContractCatalog, fetch_public, picker_product
 from dashboard.database import connection
 from dashboard.market import CtpReplay
-from dashboard.market_routing import ETF_SOURCE, FUTURES_SOURCE, MarketRouter, PositionInstruments
+from dashboard.market_routing import (
+    ETF_SOURCE, FOUNDER_SOURCE, FUTURES_SOURCE, NANHUA_SOURCE, MarketRouter, PositionInstruments,
+)
 from dashboard.products import PRODUCTS
 from dashboard.snapshots import SinaSnapshots
 from dashboard.valuation import PositionForValuation, value_account
@@ -54,11 +56,11 @@ def position_instruments(row):
     return PositionInstruments(row["exchange"], row["instrument"], row["underlying"])
 
 
-def create_app(database_path, market, static_path=None, catalog=None, *, etf_market=None, quote_mode="replay"):
+def create_app(database_path, market, static_path=None, catalog=None, *, etf_market=None, etf_live=None, quote_mode="replay"):
     # 组装看板的 HTTP 和 WebSocket 入口。行情与合约目录可以替换，便于使用可控数据测试。
     if catalog is None:
         catalog = ContractCatalog(database_path)
-    market_router = MarketRouter(market, etf=etf_market, mode=quote_mode)
+    market_router = MarketRouter(market, etf=etf_market, etf_live=etf_live, mode=quote_mode)
 
     def update_subscriptions():
         # 从数据库重建当前订阅集合，供启动和持仓增删改后调用。
@@ -123,7 +125,7 @@ def create_app(database_path, market, static_path=None, catalog=None, *, etf_mar
                 "product": picker_product(position),
                 "replay_supported": quotes.source is not None,
                 "quote_source": quotes.source,
-                "quote_mode": quote_mode,
+                "quote_mode": quotes.mode or quote_mode,
                 "quote": asdict(quote) if quote else None,
                 "underlying_quote": asdict(underlying_quote) if underlying_quote else None,
             })
@@ -263,9 +265,17 @@ def create_app(database_path, market, static_path=None, catalog=None, *, etf_mar
 
 
 configured_mode = os.environ.get("DASHBOARD_QUOTE_MODE", "latest")
+etf_live = None
 if configured_mode == "latest":
     futures_feed = SinaSnapshots()
     etf_feed = SinaSnapshots(securities=True)
+    sopt_sdk = "openctp_ctpopt.soptthostmduserapi"
+    etf_live = {
+        NANHUA_SOURCE: CtpReplay(NANHUA_SOURCE, "tcp://101.230.216.141:42313", sopt_sdk,
+                                 encode_symbols=True, broker_id="8050"),
+        FOUNDER_SOURCE: CtpReplay(FOUNDER_SOURCE, "tcp://101.230.84.189:61213", sopt_sdk,
+                                  encode_symbols=True, broker_id=""),
+    }
 elif configured_mode == "replay":
     futures_feed = CtpReplay(FUTURES_SOURCE, "tcp://182.254.243.31:40011", "ctp")
     etf_feed = CtpReplay(ETF_SOURCE, "tcp://trading.openctp.cn:30011", "openctp_tts.thostmduserapi", encode_symbols=True)
@@ -279,5 +289,6 @@ app = create_app(
     FilePath(__file__).with_name("static"),
     ContractCatalog(database_path, fetch_public),
     etf_market=etf_feed,
+    etf_live=etf_live,
     quote_mode=configured_mode,
 )

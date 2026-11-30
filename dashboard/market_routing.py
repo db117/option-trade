@@ -1,6 +1,8 @@
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import datetime, time, timedelta
+from zoneinfo import ZoneInfo
 from typing import Protocol
 
 from dashboard.catalog import SECURITIES_EXCHANGES
@@ -9,9 +11,14 @@ from dashboard.market import Quote
 
 FUTURES_SOURCE = "SimNow"
 ETF_SOURCE = "OpenCTP TTS"
+NANHUA_SOURCE = "南华期货"
+FOUNDER_SOURCE = "方正中期"
 _SNAPSHOT_SOURCE = "新浪财经"
 _FUTURES = "futures"
 _ETF = "etf"
+_CHINA = ZoneInfo("Asia/Shanghai")
+_ETF_SESSIONS = ((time(9, 15), time(9, 25)), (time(9, 30), time(11, 30)), (time(13), time(15)))
+_ETF_MAX_QUOTE_AGE = timedelta(seconds=30)
 
 
 class _MarketAdapter(Protocol):
@@ -40,6 +47,7 @@ class PositionQuotes:
     source: str | None
     quote: Quote | None
     underlying_quote: Quote | None
+    mode: str | None = None
 
 
 @dataclass(frozen=True)
@@ -70,10 +78,26 @@ def _market_for(exchange: str) -> str:
     return _ETF if exchange in SECURITIES_EXCHANGES else _FUTURES
 
 
+def _fresh_etf_quote(quote: Quote, now: datetime) -> bool:
+    if quote.action_day != now.strftime("%Y%m%d") or all(
+        price is None for price in (quote.last, quote.bid, quote.ask)
+    ):
+        return False
+    try:
+        stamp = datetime.combine(now.date(), time.fromisoformat(quote.time), tzinfo=_CHINA)
+    except ValueError:
+        return False
+    return -timedelta(seconds=1) <= now - stamp <= _ETF_MAX_QUOTE_AGE
+
+
 class MarketRouter:
-    def __init__(self, futures: _MarketAdapter, *, etf: _MarketAdapter | None = None, mode: str):
+    def __init__(
+        self, futures: _MarketAdapter, *, etf: _MarketAdapter | None = None, mode: str,
+        etf_live: Mapping[str, _MarketAdapter] | None = None,
+    ):
         # 登记各路行情适配器、来源名称和数字代码标的的订阅能力。
         self._mode = mode
+        self._etf_live = dict(etf_live or {})
         latest = mode == "latest"
         self._feeds = {
             _FUTURES: _Feed(futures, _SNAPSHOT_SOURCE if latest else FUTURES_SOURCE, "期货／股指", latest),
@@ -96,6 +120,8 @@ class MarketRouter:
                 instruments[key].add(underlying)
         for key, feed in self._feeds.items():
             feed.adapter.subscribe(instruments[key])
+        for adapter in self._etf_live.values():
+            adapter.subscribe(instruments[_ETF])
 
     @contextmanager
     def running(self) -> Iterator[None]:
@@ -104,6 +130,9 @@ class MarketRouter:
             for feed in self._feeds.values():
                 feed.adapter.start()
                 shutdown.callback(feed.adapter.close)
+            for adapter in self._etf_live.values():
+                adapter.start()
+                shutdown.callback(adapter.close)
             yield
 
     def snapshot(self, positions: Iterable[PositionInstruments]) -> MarketSnapshot:
@@ -115,7 +144,9 @@ class MarketRouter:
             snapshots[key] = quotes
             statuses[key] = FeedStatus(feed.source, feed.market, self._mode, status)
 
+        live_etf = self._live_etf_quotes()
         routed_quotes = []
+        etf_sources = set()
         for position in positions:
             key = _market_for(position.exchange)
             feed_status = statuses.get(key)
@@ -123,7 +154,41 @@ class MarketRouter:
                 routed_quotes.append(PositionQuotes(None, None, None))
                 continue
             quotes = snapshots[key]
-            routed_quotes.append(PositionQuotes(
-                feed_status.source, quotes.get(position.instrument), quotes.get(position.underlying),
-            ))
+            quote = quotes.get(position.instrument)
+            underlying = quotes.get(position.underlying)
+            source, mode = feed_status.source, self._mode
+            if key == _ETF:
+                if position.instrument in live_etf:
+                    source, live_quote = live_etf[position.instrument]
+                    mode = "live"
+                    # 新浪 Greeks 只有在同日报价和成交价一致时才补入实时报价。
+                    if quote is not None and quote.action_day == live_quote.action_day and quote.last == live_quote.last:
+                        live_quote = replace(live_quote, delta=quote.delta, gamma=quote.gamma,
+                                             theta=quote.theta, vega=quote.vega)
+                    quote = live_quote
+                if position.underlying in live_etf:
+                    _, underlying = live_etf[position.underlying]
+                if quote is not None:
+                    etf_sources.add(source)
+            routed_quotes.append(PositionQuotes(source, quote, underlying, mode))
+
+        if etf_sources.intersection(self._etf_live):
+            sources = [source for source in (*self._etf_live, _SNAPSHOT_SOURCE) if source in etf_sources]
+            statuses[_ETF] = replace(statuses[_ETF], source=" / ".join(sources), mode="live", status="connected")
         return MarketSnapshot(statuses[_FUTURES], tuple(statuses.values()), routed_quotes)
+
+    def _live_etf_quotes(self) -> dict[str, tuple[str, Quote]]:
+        if not self._etf_live:
+            return {}
+        now = datetime.now(_CHINA)
+        if now.weekday() >= 5 or not any(start <= now.time() < end for start, end in _ETF_SESSIONS):
+            return {}
+        selected = {}
+        for source, adapter in self._etf_live.items():
+            status, quotes = adapter.snapshot()
+            if status not in {"connected", "subscription_error"}:
+                continue
+            for code, quote in quotes.items():
+                if code not in selected and _fresh_etf_quote(quote, now):
+                    selected[code] = (source, quote)
+        return selected

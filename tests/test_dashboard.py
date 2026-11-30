@@ -1,12 +1,17 @@
 import unittest
+from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 from fastapi.testclient import TestClient
 
 from dashboard.app import create_app
 from dashboard.catalog import CatalogUnavailable, ContractCatalog
 from dashboard.market import Quote
+from dashboard.market_routing import FOUNDER_SOURCE, NANHUA_SOURCE, MarketRouter, PositionInstruments
 
 
 class Replay:
@@ -33,6 +38,49 @@ class Replay:
     def snapshot(self):
         # 返回已连接状态和已订阅代码的测试报价。
         return "connected", {code: self.quotes[code] for code in self.instruments}
+
+
+class EtfRoutingTest(unittest.TestCase):
+    def test_etf_prefers_fresh_primary_then_backup_and_uses_sina_after_close(self):
+        option = "10011428"
+        underlying = "510050"
+        quote = Quote("20261130", "20261130", "10:00:00", 0.05, 0.049, 0.051)
+        spot = Quote("20261130", "20261130", "10:00:00", 2.96, 2.95, 2.97)
+        sina = Replay({option: replace(quote, delta=0.55), underlying: spot})
+        nanhua = Replay({option: quote, underlying: spot})
+        founder = Replay({option: replace(quote, bid=0.048), underlying: spot})
+        router = MarketRouter(
+            Replay(), etf=sina, mode="latest", etf_live={NANHUA_SOURCE: nanhua, FOUNDER_SOURCE: founder},
+        )
+        positions = [PositionInstruments("SSE", option, underlying)]
+        router.replace_subscriptions(positions)
+        self.assertEqual(nanhua.instruments, {option, underlying})
+        self.assertEqual(founder.instruments, {option, underlying})
+
+        with patch("dashboard.market_routing.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 11, 30, 10, 0, 3, tzinfo=ZoneInfo("Asia/Shanghai"))
+            state = router.snapshot(positions)
+            self.assertEqual((state.feeds[1].source, state.feeds[1].mode), (NANHUA_SOURCE, "live"))
+            self.assertEqual(state.positions[0].quote.delta, 0.55)
+
+            nanhua.quotes[option] = replace(quote, time="09:59:32")
+            state = router.snapshot(positions)
+            self.assertEqual(state.positions[0].source, FOUNDER_SOURCE)
+            self.assertEqual(state.positions[0].quote.bid, 0.048)
+
+            nanhua.quotes[option] = quote
+            with patch.object(nanhua, "snapshot", return_value=("disconnected", nanhua.quotes)):
+                self.assertEqual(router.snapshot(positions).positions[0].source, FOUNDER_SOURCE)
+            self.assertEqual(router.snapshot(positions).positions[0].source, NANHUA_SOURCE)
+
+            clock.now.return_value = datetime(2026, 11, 30, 10, 1, tzinfo=ZoneInfo("Asia/Shanghai"))
+            self.assertEqual(router.snapshot(positions).positions[0].source, "新浪财经")
+
+            clock.now.return_value = datetime(2026, 11, 30, 15, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+            nanhua.quotes[option] = replace(quote, time="14:59:59")
+            state = router.snapshot(positions)
+            self.assertEqual((state.feeds[1].source, state.feeds[1].mode), ("新浪财经", "latest"))
+            self.assertEqual((state.positions[0].source, state.positions[0].quote), ("新浪财经", sina.quotes[option]))
 
 
 class DashboardTest(unittest.TestCase):

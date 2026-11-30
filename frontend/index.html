@@ -12,7 +12,7 @@
         <h1>期权持仓看板</h1>
         <div class="feeds" aria-label="行情连接">
           <div v-for="feed in state?.market.feeds" :key="feed.market" class="feed">
-            <span class="badge">{{ feed.mode === 'replay' ? feed.source + ' 回放' : feed.market + ' · 最新快照' }}</span>
+            <span class="badge">{{ feed.mode === 'replay' ? feed.source + ' 回放' : feed.market + ' · ' + feed.source }}</span>
             <span class="feed-status" :data-connected="connected && feed.status === 'connected'">{{ connectionLabel(feed) }}</span>
           </div>
         </div>
@@ -169,7 +169,7 @@
                         </dl>
                         <span v-else>—</span>
                     </td>
-                  <td>{{ quoteDate(position.quote) }}<small v-if="position.quote?.trading_day && position.quote.trading_day !== position.quote.action_day">交易日 {{ displayDay(position.quote.trading_day) }}</small><small v-if="position.quote_source">{{ position.quote_source }} {{ position.quote_mode === 'replay' ? '回放' : '快照' }}</small></td>
+                  <td>{{ quoteDate(position.quote) }}<small v-if="position.quote?.trading_day && position.quote.trading_day !== position.quote.action_day">交易日 {{ displayDay(position.quote.trading_day) }}</small><small v-if="position.quote_source">{{ position.quote_source }} {{ {replay: '回放', latest: '快照', live: '推送'}[position.quote_mode] }}</small></td>
                   <td><div class="row-actions">
                     <button class="text-button" :disabled="saving" @click="editPosition(position)">编辑</button>
                     <button class="text-button" :disabled="saving" @click="removePosition(position)">移除</button>
