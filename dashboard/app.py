@@ -2,7 +2,6 @@ import asyncio
 import os
 from collections.abc import AsyncIterator, Mapping
 from contextlib import ExitStack, asynccontextmanager
-from dataclasses import asdict
 from decimal import Decimal
 from fastapi import FastAPI, HTTPException, Path, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -12,24 +11,22 @@ from pathlib import Path as FilePath
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
-from typing import Annotated, Literal, NotRequired, cast
+from typing import Annotated, Literal, NotRequired
 
 from typing_extensions import TypedDict
 
 from dashboard.catalog import (
     SILVER_REPLAY, CatalogItem, CatalogUnavailable, Contract, ContractCatalog, InvalidContractSelection, fetch_public,
-    picker_product,
 )
+from dashboard.dashboard_snapshot import DashboardResponse, DashboardSnapshot, amount
 from dashboard.database import connection
-from dashboard.greeks import PricingModel
 from dashboard.market import CtpReplay
 from dashboard.market_routing import (
     ETF_SOURCE, FOUNDER_SOURCE, FUTURES_SOURCE, NANHUA_SOURCE, MarketAdapter, MarketRouter, SnapshotAdapter,
 )
-from dashboard.position_subscriptions import PositionSubscriptions, position_instruments
+from dashboard.position_subscriptions import PositionSubscriptions
 from dashboard.rates import ChinaBondRates
 from dashboard.snapshots import OpenCTPSnapshots, SinaSnapshots
-from dashboard.valuation import PositionForValuation, UnderlyingMetric, value_account
 
 PositionID = Annotated[int, Path(gt=0, le=2**63 - 1)]
 Symbol = Annotated[str, Query(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9_+-]+$")]
@@ -75,85 +72,6 @@ class PositionCreated(TypedDict):
     id: int
 
 
-class DashboardPosition(TypedDict):
-    id: int
-    exchange: str
-    instrument: str
-    side: Literal["long", "short"]
-    quantity: int
-    entry_price: str
-    product: str
-    name: str
-    month: str
-    expiry: str
-    underlying: str
-    multiplier: int
-    option_type: str
-    strike: float | None
-    product_name: str | None
-    replay_supported: bool
-    quote_source: str | None
-    underlying_source: str | None
-    greeks_rate_date: str | None
-    greeks_model: PricingModel | None
-    quote_mode: str
-    quote: dict[str, str | float | None] | None
-    underlying_quote: dict[str, str | float | None] | None
-    mark: NotRequired[str | None]
-    mark_source: NotRequired[Literal["mid", "last"] | None]
-    pnl: NotRequired[str | None]
-
-
-class DashboardMarket(TypedDict):
-    source: str
-    mode: str
-    status: str
-    feeds: list[dict[str, str]]
-
-
-class DashboardSummary(TypedDict):
-    pnl: str | None
-    return_rate: str | None
-    count: int
-    valued_count: int
-    estimated_equity: str | None
-    gross_exposure: str | None
-    gross_leverage: str | None
-    leverage_covered_count: int
-
-
-class DashboardGreekExposure(TypedDict):
-    value: str | None
-    covered_count: int
-
-
-class DashboardGreeksGroup(TypedDict):
-    exchange: str
-    code: str
-    name: str
-    position_count: int
-    metrics: dict[UnderlyingMetric, DashboardGreekExposure]
-
-
-class DashboardUnderlyingGreeks(TypedDict):
-    groups: list[DashboardGreeksGroup]
-    unidentified_count: int
-
-
-class DashboardResponse(TypedDict):
-    contract: dict[str, str | int | float | bool | None]
-    capital: str | None
-    market: DashboardMarket
-    summary: DashboardSummary
-    underlying_greeks: DashboardUnderlyingGreeks
-    positions: list[DashboardPosition]
-
-
-def amount(value: Decimal | None) -> str | None:
-    # 金额以十进制字符串返回，避免序列化成浮点数时引入舍入误差。
-    return format(value.normalize(), "f") if value is not None else None
-
-
 def create_app(
     database_path: FilePath,
     market: MarketAdapter,
@@ -175,6 +93,10 @@ def create_app(
     )
 
     subscriptions = PositionSubscriptions(database_path, market_router)
+    snapshot = DashboardSnapshot(
+        database_path, contract_catalog, market_router, quote_mode=quote_mode,
+        get_rate=rates.get if rates is not None else None,
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -224,113 +146,10 @@ def create_app(
     async def catalog_unavailable(_request: Request, _error: CatalogUnavailable) -> JSONResponse:
         return JSONResponse({"detail": "OpenCTP 合约目录暂不可用，请稍后重试"}, status_code=503)
 
-    def dashboard_snapshot() -> DashboardResponse:
-        # HTTP 查询和每秒 WebSocket 推送共用这套估值口径。
-        # 读取账户、持仓和行情，再把估值结果组装成前端需要的快照。
-        with connection(database_path) as database:
-            capital_row = database.execute("SELECT capital FROM account WHERE id = 1").fetchone()
-            positions = database.execute("""
-                SELECT p.*, c.product, c.name, c.month, c.expiry, c.underlying, c.multiplier,
-                       c.option_type, c.strike,
-                       (SELECT u.product FROM contracts AS u
-                        WHERE u.exchange = c.exchange AND u.instrument = c.underlying COLLATE NOCASE
-                          AND u.option_type = ''
-                        ORDER BY (u.instrument = c.underlying) DESC, u.catalog_imported DESC, u.instrument
-                        LIMIT 1) AS futures_product
-                FROM positions AS p JOIN contracts AS c USING (exchange, instrument)
-                ORDER BY p.id
-            """).fetchall()
-        capital = capital_row["capital"] if capital_row else None
-        market_snapshot = market_router.snapshot(position_instruments(position) for position in positions)
-        positions_with_quotes = [
-            (position, picker_product(position), quotes)
-            for position, quotes in zip(positions, market_snapshot.positions, strict=True)
-        ]
-        valuation_positions = []
-        for position, product, quotes in positions_with_quotes:
-            group = None
-            if position["option_type"]:
-                group = contract_catalog.greeks_underlying(
-                    position["exchange"], position["underlying"], product, position["futures_product"],
-                )
-            valuation_positions.append(PositionForValuation(
-                side=position["side"],
-                quantity=position["quantity"],
-                multiplier=position["multiplier"],
-                entry_price=Decimal(position["entry_price"]),
-                quotes=quotes,
-                exchange=position["exchange"],
-                option_type=position["option_type"],
-                strike=position["strike"],
-                expiry=position["expiry"],
-                greeks_underlying=group,
-            ))
-        valuation = value_account(
-            Decimal(capital) if capital is not None else None, valuation_positions, quote_mode=quote_mode,
-            get_rate=rates.get if rates is not None else None,
-        )
-        rows: list[DashboardPosition] = []
-        for (position, product, quotes), valued in zip(positions_with_quotes, valuation.positions, strict=True):
-            position_data = dict(position)
-            position_data.pop("futures_product")
-            rows.append(cast(DashboardPosition, {
-                **position_data,
-                "product": product,
-                "product_name": contract_catalog.product_name(position["exchange"], product),
-                "replay_supported": quotes.source is not None,
-                "quote_source": quotes.source if valued.quote else None,
-                "underlying_source": quotes.underlying_source,
-                "greeks_rate_date": valued.greeks_rate_date.isoformat() if valued.greeks_rate_date else None,
-                "greeks_model": valued.greeks_model,
-                "quote_mode": quotes.mode or quote_mode,
-                "quote": asdict(valued.quote) if valued.quote else None,
-                "underlying_quote": asdict(quotes.underlying_quote) if quotes.underlying_quote else None,
-                "mark": amount(valued.mark),
-                "mark_source": valued.mark_source,
-                "pnl": amount(valued.pnl),
-            }))
-        greeks_by_underlying: list[DashboardGreeksGroup] = [
-            {
-                "exchange": group.exchange,
-                "code": group.code,
-                "name": group.name,
-                "position_count": group.position_count,
-                "metrics": {
-                    field: {"value": amount(exposure.value), "covered_count": exposure.covered_count}
-                    for field, exposure in group.metrics.items()
-                },
-            }
-            for group in valuation.underlying_greeks
-        ]
-        return {
-            "contract": asdict(SILVER_REPLAY),
-            "capital": capital,
-            "market": {
-                "source": market_snapshot.primary.source,
-                "mode": market_snapshot.primary.mode,
-                "status": market_snapshot.primary.status,
-                "feeds": [asdict(feed) for feed in market_snapshot.feeds],
-            },
-            "summary": {
-                "pnl": amount(valuation.pnl),
-                "return_rate": amount(valuation.return_rate),
-                "count": len(rows),
-                "valued_count": valuation.valued_count,
-                "estimated_equity": amount(valuation.estimated_equity),
-                "gross_exposure": amount(valuation.gross_exposure),
-                "gross_leverage": amount(valuation.gross_leverage),
-                "leverage_covered_count": valuation.leverage_covered_count,
-            },
-            "underlying_greeks": {
-                "groups": greeks_by_underlying, "unidentified_count": valuation.unidentified_count,
-            },
-            "positions": rows,
-        }
-
     @app.get("/api/dashboard")
     async def get_dashboard() -> DashboardResponse:
         # 返回一次完整快照，供 HTTP 客户端主动查询。
-        return dashboard_snapshot()
+        return snapshot.build()
 
     @app.get("/api/contracts/exchanges")
     def exchanges() -> list[CodeName]:
@@ -427,7 +246,7 @@ def create_app(
         await websocket.accept()
         try:
             while True:
-                await websocket.send_json(dashboard_snapshot())
+                await websocket.send_json(snapshot.build())
                 await asyncio.sleep(1)
         except WebSocketDisconnect:
             pass

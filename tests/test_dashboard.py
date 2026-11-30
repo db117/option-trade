@@ -790,6 +790,39 @@ class DashboardTest(unittest.TestCase):
                 self.assertEqual(state["summary"]["valued_count"], 0)
                 self.assertEqual(client.delete("/api/positions/9223372036854775808").status_code, 422)
 
+    def test_http_and_websocket_share_the_public_snapshot_for_repeated_contracts(self):
+        with TemporaryDirectory() as directory:
+            database = Path(directory) / "account.sqlite3"
+            with TestClient(create_app(database, Replay())) as client:
+                self.assertEqual(client.put("/api/capital", json={"capital": "10000"}).status_code, 204)
+                contract = {"exchange": "SHFE", "instrument": "ag2701C9700"}
+                long_position = client.post("/api/positions", json={
+                    **contract, "side": "long", "quantity": 2, "entry_price": "100",
+                })
+                short_position = client.post("/api/positions", json={
+                    **contract, "side": "short", "quantity": 3, "entry_price": "103",
+                })
+                self.assertEqual(long_position.status_code, 201)
+                self.assertEqual(short_position.status_code, 201)
+                with connection(database) as db:
+                    db.execute("ALTER TABLE positions ADD COLUMN internal_note TEXT DEFAULT 'private'")
+
+                response = client.get("/api/dashboard")
+                self.assertEqual(response.status_code, 200)
+                snapshot = response.json()
+                with client.websocket_connect("/ws") as websocket:
+                    pushed = websocket.receive_json()
+
+                for payload in (snapshot, pushed):
+                    for position in payload["positions"]:
+                        self.assertNotIn("internal_note", position)
+                    self.assertEqual(
+                        [(position["id"], position["pnl"]) for position in payload["positions"]],
+                        [(long_position.json()["id"], "150"), (short_position.json()["id"], "-90")],
+                    )
+                    self.assertEqual(payload["summary"]["pnl"], "60")
+                self.assertEqual(snapshot, pushed)
+
     def test_position_lifecycle_and_replay_valuation_survive_restart(self):
         # 验证新增、编辑、删除后的估值结果，以及重启后本金和持仓是否恢复。
         with TemporaryDirectory() as directory:
