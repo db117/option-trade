@@ -6,7 +6,7 @@ from math import erf, sqrt
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from fastapi.testclient import TestClient
 
@@ -17,7 +17,7 @@ from dashboard.greeks import PricingInputs, american_futures_greeks, european_gr
 from dashboard.market import Quote
 from dashboard.market_routing import NANHUA_SOURCE, MarketRouter, PositionInstruments
 from dashboard.rates import ChinaBondRates, fetch_rates
-from dashboard.snapshots import OpenCTPSnapshots
+from dashboard.snapshots import INDEX_QUOTE_MARKET, OpenCTPSnapshots
 from test_dashboard import Replay
 
 
@@ -123,6 +123,57 @@ class GreeksTest(unittest.TestCase):
             self.assertEqual(result.source, "OpenCTP")
             self.assertEqual(result.greeks_inputs, PricingInputs(now.replace(minute=55), 2, 100))
             self.assertEqual(result.pricing_model, "美式二叉树估算")
+
+    def test_mixed_markets_share_one_openctp_request_and_route_each_position_in_order(self):
+        now = datetime(2026, 11, 30, 14, 56, tzinfo=CHINA)
+        index = PositionInstruments("CFFEX", "IO2612-C-4000", "000300", "IO")
+        silver = PositionInstruments("SHFE", "ag2701C9700", "ag2701", "ag_o")
+        live = PositionInstruments("SSE", OPTION, SPOT)
+        missing = replace(live, instrument="10011429")
+        positions = [index, missing, silver, live, missing]
+
+        close = Quote("20261130", "20261130", "14:55:00", 100, None, None, close=100)
+        sina_option = replace(close, last=98, close=None)
+        sina_index = replace(close, last=4000, close=None)
+        futures = Replay({index.instrument: sina_option, index.underlying: sina_index})
+        option_tick = Quote("20261130", "20261130", "14:56:00", 0.04, 0.03, 0.05)
+        spot_tick = replace(option_tick, last=None, bid=2.95, ask=2.97)
+        etf_live = Replay({live.instrument: option_tick, live.underlying: spot_tick})
+        etf_sina = Replay()
+        snapshot_quotes = {
+            (index.exchange, index.instrument): close,
+            (silver.exchange, silver.instrument): close,
+            (silver.exchange, silver.underlying): replace(close, last=10000, close=10000),
+            (missing.exchange, missing.instrument): replace(close, last=0.03, close=0.03),
+        }
+        snapshots = Mock()
+        snapshots.get.side_effect = lambda keys: (
+            "connected", {key: snapshot_quotes[key] for key in keys if key in snapshot_quotes},
+        )
+        router = MarketRouter(
+            futures, etf=etf_sina, etf_live={NANHUA_SOURCE: etf_live}, mode="latest",
+            openctp_snapshots=snapshots, local_greeks=True,
+            futures_sessions=lambda *_: [(time(9), time(14, 55))],
+        )
+        router.replace_subscriptions(iter(positions))
+        self.assertEqual(etf_sina.instruments, set())
+        with patch("dashboard.market_routing.datetime", wraps=datetime) as clock:
+            clock.now.return_value = now
+            result = router.snapshot(iter(positions))
+
+        snapshots.get.assert_called_once_with(set(snapshot_quotes) | {(INDEX_QUOTE_MARKET, index.underlying)})
+        self.assertEqual([feed.source for feed in result.feeds], ["新浪财经 / OpenCTP", f"{NANHUA_SOURCE} / OpenCTP"])
+        self.assertEqual(result.primary, result.feeds[0])
+        index_row, missing_row, silver_row, live_row, duplicate = result.positions
+        self.assertEqual(duplicate, missing_row)
+        self.assertEqual((index_row.source, index_row.quote, index_row.underlying_quote),
+                         ("新浪财经", sina_option, sina_index))
+        self.assertIsNone(index_row.greeks_inputs)
+        self.assertEqual((missing_row.source, missing_row.underlying_source), ("OpenCTP", NANHUA_SOURCE))
+        self.assertIsNone(missing_row.greeks_inputs)
+        self.assertEqual((silver_row.source, silver_row.underlying_source), ("OpenCTP", "OpenCTP"))
+        self.assertEqual(silver_row.greeks_inputs, PricingInputs(now.replace(minute=55), 100, 10000))
+        self.assertEqual(live_row.greeks_inputs, PricingInputs(now, 0.04, 2.96))
 
     def test_old_index_series_resolves_to_the_index_from_the_catalog(self):
         calls = []

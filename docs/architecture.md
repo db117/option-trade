@@ -109,33 +109,39 @@ flowchart LR
     MODE{"DASHBOARD_QUOTE_MODE"}:::entry
     LATEST["latest · 默认模式"]:::market
     REPLAY["replay · 开发回放"]:::replay
-    ETFL["ETF 期权及标的<br/>南华期货 → 方正中期<br/>缺价或休市 → OpenCTP"]:::market
-    FUTL["商品、股指<br/>新浪 · 常规估值<br/>OpenCTP · 期权收盘配对"]:::market
+    ETFL["ETF 实时柜台<br/>南华期货 → 方正中期"]:::market
+    FUTL["商品、股指<br/>新浪财经快照"]:::market
     ETFR["ETF 期权及标的<br/>OpenCTP TTS"]:::replay
     FUTR["期货及期权<br/>SimNow 7×24"]:::replay
+    ETF_RULES["ETF 路由<br/>逐合约选源和补缺"]:::market
+    FUT_RULES["期货与股指路由<br/>休市时整对切换"]:::market
     ROUTED["MarketRouter<br/>合约与标的报价<br/>行情状态、定价输入"]:::entry
+    OPENCTP["OpenCTP 收盘快照"]:::market
     MODE --> LATEST
     MODE --> REPLAY
     LATEST --> ETFL
     LATEST --> FUTL
     REPLAY --> ETFR
     REPLAY --> FUTR
-    ETFL --> ROUTED
-    FUTL --> ROUTED
-    ETFR --> ROUTED
-    FUTR --> ROUTED
+    ETFL --> ETF_RULES
+    ETFR --> ETF_RULES
+    FUTL --> FUT_RULES
+    FUTR --> FUT_RULES
+    ETF_RULES <--> ROUTED
+    FUT_RULES <--> ROUTED
+    ROUTED <-->|" latest 模式合并后按需读取 "| OPENCTP
     classDef entry fill: #e7f0ff, stroke: #3b6cb4, color: #112b4d
     classDef market fill: #daf5eb, stroke: #438974, color: #13372d
     classDef replay fill: #f2eaff, stroke: #8764b9, color: #321c52
 ```
 
-| 模块                                                  | 外部输入及处理                                                                                                                                                                                                                                           |
-|-------------------------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| [`market.py`](../dashboard/market.py)                 | `CtpReplay` 同时接柜台实时和开发回放。柜台用 `openctp-ctpopt`，SimNow 用 `ctp-python`，OpenCTP TTS 用 `openctp-tts`。SDK Tick 归一为 `Quote`，统一保存交易日、自然日、时刻及盘口。                                                                       |
-| [`snapshots.py`](../dashboard/snapshots.py)           | `SinaSnapshots` 默认每五秒轮询订阅代码。当前默认配置只给期货和股指这一路设置新浪订阅。`OpenCTPSnapshots` 按缺价或收盘计算需要访问 OpenCTP `prices`，立即返回缓存，后台补齐。                                                                             |
-| [`market_routing.py`](../dashboard/market_routing.py) | 按交易时段、合约和报价状态选源。ETF 开市时逐合约优先取南华期货 30 秒内的有效价，其次方正中期。两路缺价或休市时使用可用的 OpenCTP 快照。商品和股指盘中使用新浪报价，休市时有合格的期权与标的收盘配对才切到 OpenCTP。SimNow 回放不订阅数字代码的现货指数。 |
-| [`catalog.py`](../dashboard/catalog.py)               | 从 OpenCTP `markets`、`products`、`times` 和 `instruments` 同步基础资料。合约用交易所和代码联合识别，中金所股指期权解析到实际指数代码。品种和 ETF 现货有 [`products.py`](../dashboard/products.py) 内置数据。                                            |
-| [`rates.py`](../dashboard/rates.py)                   | 查询中债 3 个月国债收益率。读取 SQLite 缓存中估值时点可用的最近曲线，按需安排后台补齐。                                                                                                                                                                  |
+| 模块                                                  | 外部输入及处理                                                                                                                                                                                                                                                                                                                         |
+|-------------------------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| [`market.py`](../dashboard/market.py)                 | `CtpReplay` 同时接柜台实时和开发回放。柜台用 `openctp-ctpopt`，SimNow 用 `ctp-python`，OpenCTP TTS 用 `openctp-tts`。SDK Tick 归一为 `Quote`，统一保存交易日、自然日、时刻及盘口。                                                                                                                                                     |
+| [`snapshots.py`](../dashboard/snapshots.py)           | `SinaSnapshots` 默认每五秒轮询订阅代码。当前默认配置只给期货和股指这一路设置新浪订阅。`OpenCTPSnapshots` 按缺价或收盘计算需要访问 OpenCTP `prices`，立即返回缓存，后台补齐。                                                                                                                                                           |
+| [`market_routing.py`](../dashboard/market_routing.py) | ETF、期货及股指按各自的市场规则订阅、选源和配对。`MarketRouter` 合并并去重 OpenCTP 所需代码，按输入顺序返回逐笔报价与定价输入。ETF 开市时逐合约优先取南华期货 30 秒内的有效价，其次方正中期，缺价或休市时用 OpenCTP。商品和股指盘中使用新浪报价，休市时有合格的期权与标的收盘配对才切到 OpenCTP。SimNow 回放不订阅数字代码的现货指数。 |
+| [`catalog.py`](../dashboard/catalog.py)               | 从 OpenCTP `markets`、`products`、`times` 和 `instruments` 同步基础资料。合约用交易所和代码联合识别，中金所股指期权解析到实际指数代码。品种和 ETF 现货有 [`products.py`](../dashboard/products.py) 内置数据。                                                                                                                          |
+| [`rates.py`](../dashboard/rates.py)                   | 查询中债 3 个月国债收益率。读取 SQLite 缓存中估值时点可用的最近曲线，按需安排后台补齐。                                                                                                                                                                                                                                                |
 
 ## 估值如何汇合
 
