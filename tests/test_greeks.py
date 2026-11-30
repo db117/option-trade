@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from dashboard.app import create_app
 from dashboard.catalog import CHINA, Contract, ContractCatalog
+from dashboard.database import connection
 from dashboard.greeks import PricingInputs, american_futures_greeks, european_greeks, pricing_inputs
 from dashboard.market import Quote
 from dashboard.market_routing import NANHUA_SOURCE, MarketRouter, PositionInstruments
@@ -75,7 +76,7 @@ class GreeksTest(unittest.TestCase):
         with TemporaryDirectory() as directory, patch("dashboard.market_routing.datetime", wraps=datetime) as clock:
             day_end = datetime.combine(DAY, time(17), CHINA)
             clock.now.return_value = day_end
-            reference = self.enterContext(patch("dashboard.app.datetime", wraps=datetime))
+            reference = self.enterContext(patch("dashboard.catalog.datetime", wraps=datetime))
             reference.now.return_value = day_end
             database = Path(directory) / "account.sqlite3"
             app = create_app(database, futures, quote_mode="latest",
@@ -135,17 +136,34 @@ class GreeksTest(unittest.TestCase):
             database = Path(directory) / "account.sqlite3"
             catalog = ContractCatalog(database, fetch)
             catalog.initialize()
-            catalog._import_exchange("CFFEX", [
-                Contract("CFFEX", "IO", "IO2612-C-4000", "沪深300认购", "2026-12", "2026-12-18",
-                         "IO2612", 100, "1", 4000),
-            ])
             try:
-                catalog.repair_index_underlyings("IO")
-                contract, _ = catalog.find("CFFEX", "IO2612-C-4000")
-                self.assertEqual(contract.underlying, "000300")
-                self.assertEqual(calls, [("instruments", {"types": "index", "areas": "cn"})])
+                catalog._import_exchange("CFFEX", [
+                    Contract("CFFEX", "IO", "IO2612-C-4000", "沪深300认购", "2026-12", "2026-12-18",
+                             "IO2612", 100, "1", 4000),
+                ])
             finally:
                 catalog.close()
+            market = Replay({})
+            app = create_app(database, market, catalog=catalog, rates=ChinaBondRates(database, lambda *_: {}),
+                             quote_mode="latest")
+            reference = self.enterContext(patch("dashboard.catalog.datetime", wraps=datetime))
+            reference.now.return_value = datetime(2026, 11, 30, 10, tzinfo=CHINA)
+            with TestClient(app) as client:
+                result = client.post("/api/positions", json={
+                    "exchange": "CFFEX", "instrument": "IO2612-C-4000", "side": "long",
+                    "quantity": 1, "entry_price": "100",
+                })
+                self.assertEqual(result.status_code, 201)
+                self.assertEqual(market.instruments, {"IO2612-C-4000", "000300"})
+                self.assertEqual(calls, [("instruments", {"types": "index", "areas": "cn"})])
+
+            with connection(database) as db:
+                db.execute("UPDATE contracts SET underlying = 'IO2612' WHERE instrument = 'IO2612-C-4000'")
+            with TestClient(app) as client:
+                holding, = client.get("/api/dashboard").json()["positions"]
+                self.assertEqual(holding["underlying"], "000300")
+                self.assertEqual(market.instruments, {"IO2612-C-4000", "000300"})
+                self.assertEqual(calls, [("instruments", {"types": "index", "areas": "cn"})] * 2)
 
     def test_index_option_and_index_close_can_come_from_different_exchanges(self):
         option = "IO2612-C-4000"
@@ -220,9 +238,8 @@ class GreeksTest(unittest.TestCase):
             ]
 
         instant = datetime(2026, 11, 30, 14, 41, 22, tzinfo=CHINA)
-        for module in ("dashboard.app", "dashboard.catalog"):
-            reference = self.enterContext(patch(f"{module}.datetime", wraps=datetime))
-            reference.now.return_value = instant
+        reference = self.enterContext(patch("dashboard.catalog.datetime", wraps=datetime))
+        reference.now.return_value = instant
         with TemporaryDirectory() as directory, patch("dashboard.market_routing.datetime", wraps=datetime) as clock:
             clock.now.return_value = instant
             database = Path(directory) / "account.sqlite3"

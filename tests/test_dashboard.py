@@ -122,9 +122,8 @@ class EtfRoutingTest(unittest.TestCase):
 class DashboardTest(unittest.TestCase):
     def setUp(self):
         trading_date = datetime(2026, 11, 30, 10, tzinfo=ZoneInfo("Asia/Shanghai"))
-        for module in ("dashboard.catalog", "dashboard.app"):
-            clock = self.enterContext(patch(f"{module}.datetime", wraps=datetime))
-            clock.now.return_value = trading_date
+        self.catalog_clock = self.enterContext(patch("dashboard.catalog.datetime", wraps=datetime))
+        self.catalog_clock.now.return_value = trading_date
 
     def test_etf_spot_can_be_saved_and_valued_in_shares_without_an_option_catalog(self):
         etf_market = Replay({"510050": Quote("20261127", "20261127", "10:42:00", 3, 2.99, 3.01)})
@@ -280,7 +279,12 @@ class DashboardTest(unittest.TestCase):
                 self.assertEqual(holding["instrument"], "ag2701C9700")
                 self.assertEqual(group["code"], "AG")
                 self.assertEqual(group["metrics"]["delta"], {"value": None, "covered_count": 0})
-                self.assertFalse(catalog.find("SHFE", holding["instrument"]).contract.listed)
+                listing = client.get("/api/contracts?exchange=SHFE&product=ag_o").json()
+                self.assertEqual(listing["items"], [])
+                position = {"exchange": "SHFE", "instrument": holding["instrument"], "side": "long",
+                            "quantity": 2, "entry_price": "100"}
+                self.assertEqual(client.post("/api/positions", json=position).status_code, 422)
+                self.assertEqual(client.put("/api/positions/1", json=position).status_code, 204)
 
     def test_latest_quote_uses_last_trade_if_bid_or_ask_is_missing(self):
         # 验证快照缺少一侧盘口时仍能按最近成交价估值，且响应标明价格来源。
@@ -526,6 +530,11 @@ class DashboardTest(unittest.TestCase):
                 self.assertEqual(attempted, ["SSE"])
                 self.assertEqual(client.get(path).json(), empty)
                 self.assertEqual(client.post("/api/contracts?exchange=SSE&product=unknown").status_code, 422)
+                position = {"exchange": "SSE", "instrument": "10011490", "side": "long",
+                            "quantity": 1, "entry_price": "0.1"}
+                result = client.post("/api/positions", json=position)
+                self.assertEqual(result.status_code, 503)
+                self.assertEqual(result.json(), {"detail": "OpenCTP 合约目录暂不可用，请稍后重试"})
                 self.assertEqual(attempted, ["SSE"])
                 self.assertEqual(client.post(path).json(), empty)
 
@@ -540,7 +549,10 @@ class DashboardTest(unittest.TestCase):
                 )
                 self.assertEqual(client.get(path).json(), result)
                 self.assertEqual(client.post(path).json(), result)
-                self.assertEqual(attempted, ["SSE"] * 4)
+                self.assertEqual(client.post("/api/contracts/refresh?exchange=SSE").json(), {"failed": False})
+                available = False
+                self.assertEqual(client.post(path).json(), {**result, "refresh_failed": True})
+                self.assertEqual(attempted, ["SSE"] * 6)
 
     def test_stale_catalog_refreshes_once_and_preserves_an_existing_holding(self):
         stale_started = Event()
@@ -589,6 +601,36 @@ class DashboardTest(unittest.TestCase):
                 self.assertEqual([item["instrument"] for item in fresh["items"]], ["ag3002"])
                 self.assertEqual(client.post("/api/positions", json=position).status_code, 422)
                 self.assertEqual(client.put(f"/api/positions/{holding_id}", json=position).status_code, 204)
+
+    def test_expired_contract_can_only_be_kept_on_its_existing_position(self):
+        expiring = {
+            "ExchangeID": "SHFE", "ProductID": "ag", "InstrumentID": "ag2611",
+            "InstrumentName": "ag2611", "ProductClass": "1", "DeliveryYear": 2026, "DeliveryMonth": 11,
+            "ExpireDate": "2026-11-30", "VolumeMultiple": 15, "OptionsType": "", "StrikePrice": None,
+        }
+        next_month = {**expiring, "InstrumentID": "ag2612", "DeliveryMonth": 12, "ExpireDate": "2026-12-15"}
+        with TemporaryDirectory() as directory:
+            database = Path(directory) / "account.sqlite3"
+            catalog = ContractCatalog(database, lambda *_: [expiring, next_month])
+            with TestClient(create_app(database, Replay(), catalog=catalog)) as client:
+                path = "/api/contracts?exchange=SHFE&product=ag"
+                self.assertEqual([item["instrument"] for item in client.get(path).json()["items"]], ["ag2611", "ag2612"])
+                position = {"exchange": "SHFE", "instrument": " AG2611 ", "side": "long",
+                            "quantity": 1, "entry_price": "100"}
+                added = client.post("/api/positions", json=position)
+                self.assertEqual(added.status_code, 201)
+                holding = f"/api/positions/{added.json()['id']}"
+
+                self.catalog_clock.now.return_value = datetime(2026, 12, 1, 10, tzinfo=ZoneInfo("Asia/Shanghai"))
+                self.assertEqual([item["instrument"] for item in client.get(path).json()["items"]], ["ag2612"])
+                rejected = client.post("/api/positions", json=position)
+                self.assertEqual(rejected.status_code, 422)
+                self.assertEqual(rejected.json(), {"detail": "合约不存在或已停止交易"})
+                self.assertEqual(client.put(holding, json={**position, "quantity": 2}).status_code, 204)
+                self.assertEqual(client.put(holding, json={**position, "instrument": "ag2612"}).status_code, 204)
+                self.assertEqual(client.put(holding, json=position).status_code, 422)
+                current, = client.get("/api/dashboard").json()["positions"]
+                self.assertEqual(current["instrument"], "ag2612")
 
     def test_base_metadata_imports_once_and_failed_manual_refresh_keeps_local_data(self):
         calls = []

@@ -3,10 +3,9 @@ import os
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import asdict
-from datetime import datetime
 from decimal import Decimal
 from fastapi import FastAPI, HTTPException, Path, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from hashlib import sha256
 from pathlib import Path as FilePath
@@ -18,7 +17,10 @@ from typing import Annotated, Literal, NotRequired, cast
 
 from typing_extensions import TypedDict
 
-from dashboard.catalog import CHINA, EXCHANGES, SILVER_REPLAY, CatalogItem, Contract, ContractCatalog, fetch_public, picker_product
+from dashboard.catalog import (
+    SILVER_REPLAY, CatalogItem, CatalogUnavailable, Contract, ContractCatalog, InvalidContractSelection, fetch_public,
+    picker_product,
+)
 from dashboard.database import connection
 from dashboard.greeks import PricingModel
 from dashboard.market import CtpReplay
@@ -153,12 +155,6 @@ def amount(value: Decimal | None) -> str | None:
     return format(value.normalize(), "f") if value is not None else None
 
 
-def validate_exchange(exchange: str) -> None:
-    # 校验交易所代码，未知代码统一返回 HTTP 422。
-    if exchange not in EXCHANGES:
-        raise HTTPException(422, "无法识别此交易所")
-
-
 def position_instruments(row: Row) -> PositionInstruments:
     # 把持仓查询结果转成行情路由需要的交易所、合约代码和标的代码。
     return PositionInstruments(row["exchange"], row["instrument"], row["underlying"], row["product"])
@@ -211,9 +207,10 @@ def create_app(
                 "SELECT 1 FROM positions WHERE exchange = ? AND instrument = ? LIMIT 1",
                 (SILVER_REPLAY.exchange, SILVER_REPLAY.instrument),
             ).fetchone() is not None
-        await run_in_threadpool(contract_catalog.initialize, has_replay_position=has_replay_position)
-        if rates is not None:
-            await run_in_threadpool(contract_catalog.repair_index_underlyings)
+        await run_in_threadpool(
+            contract_catalog.initialize, has_replay_position=has_replay_position,
+            repair_legacy_index_underlyings=rates is not None,
+        )
         update_subscriptions()
         if rates is not None:
             await run_in_threadpool(rates.start)
@@ -227,6 +224,14 @@ def create_app(
 
     app = FastAPI(lifespan=lifespan)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])
+
+    @app.exception_handler(InvalidContractSelection)
+    async def invalid_contract_selection(_request: Request, error: InvalidContractSelection) -> JSONResponse:
+        return JSONResponse({"detail": str(error)}, status_code=422)
+
+    @app.exception_handler(CatalogUnavailable)
+    async def catalog_unavailable(_request: Request, _error: CatalogUnavailable) -> JSONResponse:
+        return JSONResponse({"detail": "OpenCTP 合约目录暂不可用，请稍后重试"}, status_code=503)
 
     def dashboard_snapshot() -> DashboardResponse:
         # HTTP 查询和每秒 WebSocket 推送共用这套估值口径。
@@ -342,7 +347,6 @@ def create_app(
 
     @app.get("/api/contracts/products")
     def products(exchange: str) -> ProductList:
-        validate_exchange(exchange)
         return {"items": [{"code": code, "name": name} for code, name in contract_catalog.product_names(exchange).items()]}
 
     @app.post("/api/market-metadata/sync")
@@ -351,25 +355,16 @@ def create_app(
 
     @app.post("/api/contracts/refresh")
     def refresh_exchange(exchange: str) -> ExchangeRefresh:
-        validate_exchange(exchange)
-        _, failed = contract_catalog.refresh(exchange, force=True)
-        return {"failed": failed}
+        return {"failed": not contract_catalog.refresh_exchange(exchange)}
 
     @app.get("/api/contracts")
     @app.post("/api/contracts")
     def contracts(exchange: str, product: Symbol, request: Request, wait: bool = False) -> ContractList:
-        validate_exchange(exchange)
-        if product not in contract_catalog.product_names(exchange):
-            raise HTTPException(422, "无法识别此品种")
-        force = request.method == "POST"
-        pending, failed = (False, False)
-        if force or not product.endswith("_spot"):
-            pending, failed = contract_catalog.refresh(exchange, force=force, wait=wait)
-        items, unavailable = contract_catalog.contracts(exchange, product)
-        result: ContractList = {"items": items, "unavailable": unavailable}
-        if pending:
+        listing = contract_catalog.contracts(exchange, product, force=request.method == "POST", wait=wait)
+        result: ContractList = {"items": listing.items, "unavailable": listing.unavailable}
+        if listing.refreshing:
             result["refreshing"] = True
-        if failed and not unavailable:
+        if listing.refresh_failed:
             result["refresh_failed"] = True
         return result
 
@@ -382,28 +377,6 @@ def create_app(
                 (amount(body.capital),),
             )
 
-    def resolve_contract(body: PositionInput, original: Row | None = None) -> Contract:
-        validate_exchange(body.exchange)
-        instrument = body.instrument.strip()
-        contract, unavailable = contract_catalog.find(body.exchange, instrument)
-        if original and contract and (contract.exchange, contract.instrument) == tuple(original):
-            return contract
-        if contract is None or not contract.product.endswith("_spot"):
-            contract_catalog.refresh(body.exchange, wait=contract is None)
-            contract, unavailable = contract_catalog.find(body.exchange, instrument)
-        if contract and contract.listed and (
-                not contract.expiry or contract.expiry >= datetime.now(CHINA).date().isoformat()):
-            if (rates is not None and contract.exchange == "CFFEX" and contract.option_type
-                    and not contract.underlying.isdecimal()):
-                contract_catalog.repair_index_underlyings(contract.product)
-                repaired, _ = contract_catalog.find(body.exchange, instrument)
-                if repaired is not None:
-                    return repaired
-            return contract
-        if unavailable:
-            raise HTTPException(503, "OpenCTP 合约目录暂不可用，请稍后重试")
-        raise HTTPException(422, "合约不存在或已停止交易")
-
     def position_values(body: PositionInput, contract: Contract) -> tuple[str, str, str, int, str | None]:
         # 用目录中的标准代码和用户录入的方向、手数及均价生成持仓写入参数。
         return contract.exchange, contract.instrument, body.side, body.quantity, amount(body.entry_price)
@@ -411,7 +384,7 @@ def create_app(
     @app.post("/api/positions", status_code=201)
     async def add_position(body: PositionInput) -> PositionCreated:
         # 新增一笔持仓，提交数据库后重算订阅并返回持仓 ID。
-        contract = await run_in_threadpool(resolve_contract, body)
+        contract = await run_in_threadpool(contract_catalog.resolve_contract, body.exchange, body.instrument)
         with connection(database_path) as database:
             position_id = database.execute(
                 "INSERT INTO positions (exchange, instrument, side, quantity, entry_price) VALUES (?, ?, ?, ?, ?)",
@@ -431,7 +404,10 @@ def create_app(
             ).fetchone()
         if not original:
             raise HTTPException(404, "持仓已移除")
-        contract = await run_in_threadpool(resolve_contract, body, original)
+        contract = await run_in_threadpool(
+            contract_catalog.resolve_contract, body.exchange, body.instrument,
+            original=(original["exchange"], original["instrument"]),
+        )
         with connection(database_path) as database:
             updated = database.execute(
                 "UPDATE positions SET exchange = ?, instrument = ?, side = ?, quantity = ?, entry_price = ? WHERE id = ?",

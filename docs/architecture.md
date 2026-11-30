@@ -14,19 +14,19 @@ config:
     rankSpacing: 43
 ---
 flowchart TB
-    UI["浏览器 · Vue 3<br/>index.html / app.js / dashboard.css"]
-    API["FastAPI · 应用入口<br/>dashboard/app.py"]
-    CAT["合约目录<br/>catalog.py / products.py"]
-    DB["SQLite 访问<br/>database.py"]
-    STORE[("账户与持仓<br/>合约目录与中债利率")]
-    ROUTER["行情路由与订阅<br/>market_routing.py"]
-    STREAM["CTP 推送适配器<br/>market.py"]
-    SNAP["HTTP 快照适配器<br/>snapshots.py"]
-    RATES["中债国债利率<br/>rates.py"]
-    GREEKS["IV 与 Greeks<br/>greeks.py"]
-    VALUE["持仓估值与账户汇总<br/>valuation.py"]
+    UI["浏览器 · Vue 3<br/>index.html / app.js / dashboard.css"]:::entry
+    API["FastAPI · 应用入口<br/>dashboard/app.py"]:::entry
+    CAT["合约目录与选择规则<br/>catalog.py / products.py"]:::data
+    DB["SQLite 访问<br/>database.py"]:::data
+    STORE[("账户与持仓<br/>合约目录与中债利率")]:::data
+    ROUTER["行情路由与订阅<br/>market_routing.py"]:::market
+    STREAM["CTP 推送适配器<br/>market.py"]:::market
+    SNAP["HTTP 快照适配器<br/>snapshots.py"]:::market
+    RATES["中债国债利率<br/>rates.py"]:::data
+    GREEKS["IV 与 Greeks<br/>greeks.py"]:::valuation
+    VALUE["持仓估值与账户汇总<br/>valuation.py"]:::valuation
     UI <-->|" HTTP / WebSocket "| API
-    API -->|" 合约校验 "| CAT
+    API -->|" 查询可选合约、解析持仓合约 "| CAT
     API -->|" 本金与持仓 "| DB
     API -->|" 持仓代码与标的 "| ROUTER
     ROUTER -->|" 交易时段 "| CAT
@@ -43,10 +43,6 @@ flowchart TB
     classDef data fill: #fff4db, stroke: #b08029, color: #48320c
     classDef market fill: #daf5eb, stroke: #438974, color: #13372d
     classDef valuation fill: #f2eaff, stroke: #8764b9, color: #321c52
-    class UI, API entry
-    class CAT, DB, STORE, RATES data
-    class ROUTER, STREAM, SNAP market
-    class GREEKS, VALUE valuation
 ```
 
 生产入口是 [`dashboard.app:app`](../dashboard/app.py)。[`compose.yaml`](../compose.yaml) 构建 [
@@ -75,7 +71,8 @@ sequenceDiagram
     C -->> A: 返回合约条款
     A -->> U: 返回可选合约
     U ->> A: POST /api/positions
-    A ->> C: 校验并解析合约
+    A ->> C: 解析可录入的合约
+    C -->> A: 返回校验后的合约，或报告目录状态
     A ->> D: 写入持仓，再读取所有当前合约及标的
     A ->> M: update_subscriptions 重建并去重订阅
     A -->> U: 201 和持仓 ID
@@ -94,7 +91,8 @@ sequenceDiagram
   `market.py` 负责在 CTP 重新登录后同步所需合约。
 - **表单和写入**。`GET /api/contracts/exchanges`、`GET /api/contracts/products`、`GET /api/contracts` 为表单提供选项。
   `POST /api/contracts`、`POST /api/contracts/refresh`、`POST /api/market-metadata/sync`
-  支持手动刷新。合约目录按交易所首次按需导入，距上次成功超过一周时可在后台刷新。过期或下架后，已有持仓仍可读取原合约条款。
+  支持手动刷新。`ContractCatalog` 决定何时刷新、哪些合约可新选，以及编辑持仓时是否可沿用过期或下架的原合约。
+  目录按交易所首次按需导入，距上次成功超过一周时可在后台刷新，失败时可继续使用已有目录。FastAPI 把目录结果转换为 HTTP 响应。
   `PUT /api/capital` 更新本金。编辑和删除持仓分别使用 `PUT`、`DELETE /api/positions/{position_id}`，保存后和新增一样重建订阅。
 - **读取和显示**。`GET /api/dashboard` 和 `/ws` 共用 `dashboard_snapshot()`。浏览器使用 `/ws` 更新 Vue
   的看板状态，断线约一秒后重连。录入草稿由前端独立维护，实时推送只更新显示数据。
@@ -108,14 +106,14 @@ config:
     wrappingWidth: 275
 ---
 flowchart LR
-    MODE{"DASHBOARD_QUOTE_MODE"}
-    LATEST["latest · 默认模式"]
-    REPLAY["replay · 开发回放"]
-    ETFL["ETF 期权及标的<br/>南华期货 → 方正中期<br/>缺价或休市 → OpenCTP"]
-    FUTL["商品、股指<br/>新浪 · 常规估值<br/>OpenCTP · 期权收盘配对"]
-    ETFR["ETF 期权及标的<br/>OpenCTP TTS"]
-    FUTR["期货及期权<br/>SimNow 7×24"]
-    ROUTED["MarketRouter<br/>合约与标的报价<br/>行情状态、定价输入"]
+    MODE{"DASHBOARD_QUOTE_MODE"}:::entry
+    LATEST["latest · 默认模式"]:::market
+    REPLAY["replay · 开发回放"]:::replay
+    ETFL["ETF 期权及标的<br/>南华期货 → 方正中期<br/>缺价或休市 → OpenCTP"]:::market
+    FUTL["商品、股指<br/>新浪 · 常规估值<br/>OpenCTP · 期权收盘配对"]:::market
+    ETFR["ETF 期权及标的<br/>OpenCTP TTS"]:::replay
+    FUTR["期货及期权<br/>SimNow 7×24"]:::replay
+    ROUTED["MarketRouter<br/>合约与标的报价<br/>行情状态、定价输入"]:::entry
     MODE --> LATEST
     MODE --> REPLAY
     LATEST --> ETFL
@@ -129,9 +127,6 @@ flowchart LR
     classDef entry fill: #e7f0ff, stroke: #3b6cb4, color: #112b4d
     classDef market fill: #daf5eb, stroke: #438974, color: #13372d
     classDef replay fill: #f2eaff, stroke: #8764b9, color: #321c52
-    class MODE, ROUTED entry
-    class LATEST, ETFL, FUTL market
-    class REPLAY, ETFR, FUTR replay
 ```
 
 | 模块                                                  | 外部输入及处理                                                                                                                                                                                                                                           |

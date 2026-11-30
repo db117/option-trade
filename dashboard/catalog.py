@@ -87,6 +87,8 @@ class CatalogRefresh(NamedTuple):
 class ContractListing(NamedTuple):
     items: list[CatalogItem]
     unavailable: bool
+    refreshing: bool
+    refresh_failed: bool
 
 
 class ContractLookup(NamedTuple):
@@ -105,6 +107,15 @@ SILVER_REPLAY = Contract(
 
 class CatalogUnavailable(Exception):
     pass
+
+
+class InvalidContractSelection(ValueError):
+    pass
+
+
+def _require_exchange(exchange: str) -> None:
+    if exchange not in EXCHANGES:
+        raise InvalidContractSelection("无法识别此交易所")
 
 
 def fetch_public(endpoint: str, params: Mapping[str, str]) -> list[object]:
@@ -195,6 +206,7 @@ class ContractCatalog:
         self._fetch = fetch
         self._metadata_fetch = metadata_fetch
         self._seed_replay = seed_replay
+        self._repair_legacy_index_underlyings = False
         self._metadata_lock = Lock()
         self._metadata: dict[str, list[dict[str, Any]]] = {}
         self._jobs_lock = Lock()
@@ -202,8 +214,9 @@ class ContractCatalog:
         self._retry_at: dict[str, float] = {}
         self._worker: ThreadPoolExecutor
 
-    def initialize(self, *, has_replay_position: bool = False) -> None:
-        # 仅初始化本地目录。远程合约同步由实际查询触发。
+    def initialize(self, *, has_replay_position: bool = False, repair_legacy_index_underlyings: bool = False) -> None:
+        # 初始化本地目录。整所合约同步由实际查询触发。
+        self._repair_legacy_index_underlyings = repair_legacy_index_underlyings
         self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="openctp-catalog")
         self._jobs.clear()
         self._retry_at.clear()
@@ -299,6 +312,8 @@ class ContractCatalog:
             ))
 
         self.sync_metadata()
+        if self._repair_legacy_index_underlyings:
+            self._repair_index_underlyings()
 
     def close(self) -> None:
         self._worker.shutdown()
@@ -339,6 +354,7 @@ class ContractCatalog:
         return names
 
     def product_names(self, exchange: str) -> dict[str, str]:
+        _require_exchange(exchange)
         if exchange in SECURITIES_EXCHANGES:
             names = PRODUCTS[exchange].copy()
             with connection(self._database_path) as database:
@@ -418,7 +434,12 @@ class ContractCatalog:
         return {exchange: sessions for exchange in SECURITIES_EXCHANGES
                 if (sessions := self.trading_sessions(exchange, ETF_OPTION_PRODUCT))}
 
-    def refresh(self, exchange: str, *, force: bool = False, wait: bool = False) -> CatalogRefresh:
+    def refresh_exchange(self, exchange: str) -> bool:
+        """手动刷新整个交易所的合约，等待完成后报告是否成功。"""
+        _require_exchange(exchange)
+        return not self._refresh(exchange, force=True).failed
+
+    def _refresh(self, exchange: str, *, force: bool = False, wait: bool = False) -> CatalogRefresh:
         """返回刷新是否仍在进行、是否失败，调用方可以继续读取本地目录。"""
         if self._fetch is None:
             return CatalogRefresh(False, False)
@@ -435,7 +456,7 @@ class ContractCatalog:
                     return CatalogRefresh(False, False)
                 if not force and monotonic() < self._retry_at.get(exchange, 0):
                     return CatalogRefresh(False, True)
-                job = self._worker.submit(self._refresh_exchange, exchange)
+                job = self._worker.submit(self._sync_exchange, exchange)
                 self._jobs[exchange] = job
             else:
                 with connection(self._database_path) as database:
@@ -445,7 +466,7 @@ class ContractCatalog:
             return CatalogRefresh(False, not job.result())
         return CatalogRefresh(True, False)
 
-    def _refresh_exchange(self, exchange: str) -> bool:
+    def _sync_exchange(self, exchange: str) -> bool:
         contracts = self._fetch_exchange(exchange)
         if contracts:
             self._import_exchange(exchange, contracts)
@@ -483,7 +504,7 @@ class ContractCatalog:
                     result[product] = next(iter(candidates))
         return result
 
-    def repair_index_underlyings(self, product: str | None = None) -> None:
+    def _repair_index_underlyings(self, product: str | None = None) -> None:
         # 老目录可能保存了中金所的期权系列代码。只为已有或即将录入的持仓修复实际指数代码。
         with connection(self._database_path) as database:
             if product is None:
@@ -556,8 +577,15 @@ class ContractCatalog:
                              UPDATE SET succeeded_at = excluded.succeeded_at
                              """, (exchange, timestamp()))
 
-    def contracts(self, exchange: str, product: str) -> ContractListing:
-        # 读取表单所选品种的合约，按月份和代码排序。ETF 期权按标的代码过滤。
+    def contracts(self, exchange: str, product: str, *, force: bool = False, wait: bool = False) -> ContractListing:
+        """查询可选合约，并报告目录同步状态。"""
+        if product not in self.product_names(exchange):
+            raise InvalidContractSelection("无法识别此品种")
+        refresh = CatalogRefresh(False, False)
+        if force or not product.endswith("_spot"):
+            refresh = self._refresh(exchange, force=force, wait=wait)
+
+        # ETF 期权按标的代码过滤，ETF 现货由本地目录提供。
         filters = "exchange = ? AND product = ?"
         params: tuple[str, ...] = (exchange, product)
         is_spot = product in ETF_SPOT_PRODUCTS.get(exchange, {})
@@ -574,9 +602,34 @@ class ContractCatalog:
             ).fetchall()
             unavailable = not is_spot and self._fetch is not None and not self._is_imported(database, exchange)
         items = [cast(CatalogItem, {**row, "product": picker_product(row)}) for row in rows]
-        return ContractListing(items, unavailable)
+        return ContractListing(items, unavailable, refresh.pending, refresh.failed and not unavailable)
 
-    def find(self, exchange: str, instrument: str) -> ContractLookup:
+    def resolve_contract(
+        self, exchange: str, instrument: str, *, original: tuple[str, str] | None = None,
+    ) -> Contract:
+        """解析可保存的合约。编辑持仓时可以继续使用原合约。"""
+        _require_exchange(exchange)
+        instrument = instrument.strip()
+        contract, unavailable = self._find(exchange, instrument)
+        if contract and (contract.exchange, contract.instrument) == original:
+            return contract
+        if contract is None or not contract.product.endswith("_spot"):
+            self._refresh(exchange, wait=contract is None)
+            contract, unavailable = self._find(exchange, instrument)
+        if unavailable:
+            raise CatalogUnavailable
+        if (contract is None or not contract.listed
+                or (contract.expiry and contract.expiry < datetime.now(CHINA).date().isoformat())):
+            raise InvalidContractSelection("合约不存在或已停止交易")
+        if (self._repair_legacy_index_underlyings and contract.exchange == "CFFEX" and contract.option_type
+                and not contract.underlying.isdecimal()):
+            self._repair_index_underlyings(contract.product)
+            repaired, _ = self._find(exchange, instrument)
+            if repaired is not None:
+                return repaired
+        return contract
+
+    def _find(self, exchange: str, instrument: str) -> ContractLookup:
         # 按交易所和合约代码定位资料，优先匹配原始大小写，其次兼容大小写不同的输入。
         with connection(self._database_path) as database:
             row = database.execute(f"""
