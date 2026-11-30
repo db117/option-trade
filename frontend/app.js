@@ -1,4 +1,4 @@
-import {computed, createApp, onMounted, onUnmounted, ref} from "./vue.js";
+import {computed, createApp, onMounted, onUnmounted, reactive, ref} from "./vue.js";
 
 const currency = new Intl.NumberFormat("zh-CN", { style: "currency", currency: "CNY" });
 const decimal = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 5 });
@@ -36,6 +36,198 @@ function positionLabel(position) {
     return [name, type, strike].filter(Boolean).join(" ");
 }
 
+function usePositionForm(request) {
+    const draft = ref(null);
+    const picker = computed(() => draft.value?.picker ?? null);
+    let cachedExchanges = [];
+    const emptyList = (items = []) => ({items, message: "", loading: false, refreshing: false});
+
+    const months = computed(() => [...new Set(picker.value?.contracts.items.map((item) => item.month).filter(Boolean))]);
+    const monthlyContracts = computed(() => {
+        const selection = picker.value;
+        return selection ? selection.contracts.items.filter((item) => item.month === selection.month) : [];
+    });
+    const availableOptionTypes = computed(() => [...new Set(monthlyContracts.value
+        .map((item) => item.option_type).filter(Boolean))].sort());
+    const optionContracts = computed(() => monthlyContracts.value.filter((item) => item.option_type === picker.value?.optionType));
+    const strikes = computed(() => [...new Set(optionContracts.value.map((item) => item.strike).filter((strike) => strike != null))]
+        .sort((left, right) => left - right));
+    const matchingContracts = computed(() => {
+        if (!availableOptionTypes.value.length) return monthlyContracts.value;
+        const {strike, optionType} = picker.value;
+        if (!optionType || !/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(strike.trim())) return [];
+        return optionContracts.value.filter((item) => item.strike === Number(strike));
+    });
+    const selectedContract = computed(() => {
+        if (!picker.value) return draft.value?.originalContract;
+        const matches = matchingContracts.value;
+        return matches.length === 1 ? matches[0] : matches.find((item) => item.instrument === picker.value.instrument);
+    });
+    const spotQuantity = computed(() => (picker.value ? picker.value.product : selectedContract.value?.product)?.endsWith("_spot"));
+    const refreshing = computed(() => picker.value?.products.refreshing || picker.value?.contracts.refreshing);
+    const canRefresh = computed(() => Boolean(picker.value?.exchange) && !picker.value.contracts.loading && !refreshing.value);
+
+    function startLoad(key, {items = [], refreshing = false, loading = true} = {}) {
+        const selection = picker.value;
+        selection[key] = {...emptyList(items), loading, refreshing};
+        const load = selection[key];
+        // 选择器关闭后，或同一列表已有更新的请求时，旧响应失效。
+        const current = () => picker.value === selection && selection[key] === load;
+        return {load, current};
+    }
+
+    async function loadExchanges() {
+        if (cachedExchanges.length) {
+            picker.value.exchanges = emptyList(cachedExchanges);
+            return;
+        }
+        const {load, current} = startLoad("exchanges");
+        try {
+            const items = await (await request("/api/contracts/exchanges", "GET")).json();
+            if (!current()) return;
+            cachedExchanges = items;
+            load.items = items;
+        } catch {
+            if (current()) load.message = "无法加载交易所，请重新打开录入表单。";
+        } finally {
+            load.loading = false;
+        }
+    }
+
+    async function loadProducts(refresh = false) {
+        const selection = picker.value;
+        if (!selection?.exchange) return;
+        const query = new URLSearchParams({exchange: selection.exchange});
+        const {load, current} = startLoad("products", {
+            items: refresh ? selection.products.items : [], loading: !refresh, refreshing: refresh,
+        });
+        try {
+            let message = "";
+            if (refresh) {
+                const result = await (await request(`/api/contracts/refresh?${query}`, "POST")).json();
+                if (!current()) return;
+                message = result.failed ? "合约同步失败，请重试。" : "合约已刷新。";
+                load.items = [];
+                load.loading = true;
+            }
+            const result = await (await request(`/api/contracts/products?${query}`, "GET")).json();
+            if (!current()) return;
+            load.items = result.items;
+            load.message = message;
+        } catch {
+            if (current()) load.message = load.loading ? "无法加载品种，请重试。" : "合约同步失败，请重试。";
+        } finally {
+            load.loading = false;
+            load.refreshing = false;
+        }
+    }
+
+    async function loadContracts(refresh = false) {
+        const {exchange, product, contracts} = picker.value;
+        const {load, current} = startLoad("contracts", {
+            items: contracts.items, loading: !contracts.items.length, refreshing: refresh,
+        });
+        try {
+            const query = new URLSearchParams({exchange, product});
+            let result = await (await request(`/api/contracts?${query}`, refresh ? "POST" : "GET")).json();
+            if (!current()) return;
+            load.items = result.items;
+            if (result.refreshing) {
+                load.loading = !result.items.length;
+                load.message = "正在刷新合约…";
+                query.set("wait", "true");
+                result = await (await request(`/api/contracts?${query}`, "GET")).json();
+                if (!current()) return;
+                load.items = result.items;
+                load.message = "";
+            }
+            if (result.unavailable || result.refresh_failed) {
+                load.message = result.items.length ? "合约同步失败，当前显示本地资料。" : "合约同步失败，请重试。";
+            } else if (!result.items.length) {
+                load.message = "该品种没有可用的合约。";
+            }
+        } catch {
+            if (current()) load.message = "无法加载合约，请重试。";
+        } finally {
+            load.loading = false;
+            load.refreshing = false;
+        }
+    }
+
+    function optionTypeChanged() {
+        picker.value.strike = "";
+        picker.value.instrument = "";
+    }
+
+    function monthChanged() {
+        picker.value.optionType = "";
+        optionTypeChanged();
+    }
+
+    function productChanged() {
+        const selection = picker.value;
+        selection.month = "";
+        monthChanged();
+        selection.contracts = emptyList();
+        if (selection.products.refreshing) selection.products = emptyList(selection.products.items);
+        selection.products.message = "";
+        if (selection.product) return loadContracts();
+    }
+
+    function exchangeChanged() {
+        const selection = picker.value;
+        selection.product = "";
+        selection.products = emptyList();
+        productChanged();
+        return loadProducts();
+    }
+
+    function refreshContracts() {
+        if (!canRefresh.value) return;
+        return picker.value.product ? loadContracts(true) : loadProducts(true);
+    }
+
+    function retryProducts() {
+        return loadProducts();
+    }
+
+    async function reloadCatalog() {
+        cachedExchanges = [];
+        if (picker.value) await Promise.all([loadExchanges(), loadProducts()]);
+    }
+
+    function changeContract() {
+        draft.value.picker = {
+            exchange: "", product: "", month: "", optionType: "", strike: "", instrument: "",
+            exchanges: emptyList(), products: emptyList(), contracts: emptyList(),
+        };
+        return loadExchanges();
+    }
+
+    function edit(position) {
+        draft.value = {
+            id: position?.id, originalContract: position, picker: null,
+            quantity: position?.quantity ?? 1, side: position?.side ?? "long", entry_price: position?.entry_price ?? "",
+        };
+        if (!position) return changeContract();
+    }
+
+    function keepOriginalContract() {
+        draft.value.picker = null;
+    }
+
+    function close() {
+        draft.value = null;
+    }
+
+    return reactive({
+        draft, picker, months, availableOptionTypes, strikes, matchingContracts, selectedContract, spotQuantity,
+        refreshing, canRefresh,
+        edit, close, changeContract, keepOriginalContract, exchangeChanged, productChanged, monthChanged,
+        optionTypeChanged, refreshContracts, retryProducts, reloadCatalog,
+    });
+}
+
 createApp({
   // 初始化看板状态、持仓录入草稿和模板需要的操作。
   setup() {
@@ -44,19 +236,10 @@ createApp({
     const error = ref("");
     const capitalEditing = ref(false);
     const capitalInput = ref("");
-    const positionInput = ref(null);
-    const exchanges = ref([]);
-    const products = ref([]);
-    const contracts = ref([]);
-    const productMessage = ref("");
-    const contractMessage = ref("");
-    const productsLoading = ref(false);
-    const contractsLoading = ref(false);
-      const contractRefreshing = ref(false);
+      const positionForm = usePositionForm(request);
       const metadataSyncing = ref(false);
       const metadataMessage = ref("");
     const saving = ref(false);
-      let contractRequest = 0;
     let socket;
     let retry;
     let stopped = false;
@@ -66,27 +249,6 @@ createApp({
       const labels = feed.mode === "latest" ? snapshotStatuses : statuses;
       return labels[feed.status] ?? "等待报价";
     }
-
-      const months = computed(() => [...new Set(contracts.value.map((item) => item.month).filter(Boolean))]);
-      const monthlyContracts = computed(() => contracts.value.filter((item) => item.month === positionInput.value?.month));
-      const availableOptionTypes = computed(() => [...new Set(monthlyContracts.value.map((item) => item.option_type).filter(Boolean))].sort());
-      const optionContracts = computed(() => monthlyContracts.value.filter((item) => item.option_type === positionInput.value?.optionType));
-      const strikes = computed(() => [...new Set(optionContracts.value.map((item) => item.strike).filter((strike) => strike != null))]
-          .sort((left, right) => left - right));
-      const matchingContracts = computed(() => {
-          if (!availableOptionTypes.value.length) return monthlyContracts.value;
-          const strike = positionInput.value.strike.trim();
-          if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(strike) || !positionInput.value.optionType) return [];
-          return optionContracts.value.filter((item) => item.strike === Number(strike));
-      });
-      const selectedContract = computed(() => {
-          const draft = positionInput.value;
-          if (!draft?.contractPickerOpen) return draft?.originalContract;
-          const matches = matchingContracts.value;
-          return matches.length === 1 ? matches[0] : matches.find((item) => item.instrument === draft.instrument);
-      });
-      const spotQuantity = computed(() => (positionInput.value?.contractPickerOpen
-          ? positionInput.value.product : selectedContract.value?.product)?.endsWith("_spot"));
 
     // 发送 HTTP 请求，有请求体时编码为 JSON，失败时优先显示后端消息。
     async function request(path, method, body) {
@@ -156,16 +318,6 @@ createApp({
       });
     }
 
-    // 首次打开录入表单时加载交易所，成功后在页面内复用。
-    async function loadExchanges() {
-      if (exchanges.value.length) return;
-      try {
-        exchanges.value = await (await request("/api/contracts/exchanges", "GET")).json();
-      } catch {
-        error.value = "无法加载交易所，请重新打开录入表单。";
-      }
-    }
-
       async function syncMetadata() {
           metadataSyncing.value = true;
           metadataMessage.value = "";
@@ -175,9 +327,7 @@ createApp({
               metadataMessage.value = result.failed.length
                   ? `${result.failed.map(key => names[key]).join("、")}同步失败，继续使用本地资料。`
                   : "基础资料已同步。";
-              exchanges.value = [];
-              await loadExchanges();
-              if (positionInput.value?.exchange) await loadProducts(positionInput.value);
+              await positionForm.reloadCatalog();
           } catch {
               metadataMessage.value = "基础资料同步失败，请重试。";
           } finally {
@@ -185,147 +335,22 @@ createApp({
           }
       }
 
-    // 根据草稿中的交易所加载品种，并更新该下拉的加载和错误状态。
-    async function loadProducts(draft) {
-      const exchange = draft.exchange;
-      // 用户可能已经切换交易所或关闭表单。过期响应不能填到当前选择中。
-      const current = () => positionInput.value === draft && draft.exchange === exchange;
-      products.value = [];
-      productMessage.value = "";
-      productsLoading.value = true;
-      try {
-        const query = new URLSearchParams({ exchange });
-        const result = await (await request(`/api/contracts/products?${query}`, "GET")).json();
-        if (!current()) return;
-        products.value = result.items;
-      } catch {
-        if (current()) productMessage.value = "无法加载品种，请重试。";
-      } finally {
-        if (current()) productsLoading.value = false;
-      }
-    }
-
-    // 加载当前交易所和品种的合约，向用户提示本地目录是否可用。
-      async function refreshContracts(draft) {
-          const exchange = draft.exchange;
-          contractRefreshing.value = true;
-          try {
-              if (draft.product) {
-                  await loadContracts(draft, true);
-              } else {
-                  const query = new URLSearchParams({exchange});
-                  const result = await (await request(`/api/contracts/refresh?${query}`, "POST")).json();
-                  if (positionInput.value === draft && draft.exchange === exchange) {
-                      await loadProducts(draft);
-                      productMessage.value = result.failed ? "合约同步失败，请重试。" : "合约已刷新。";
-                  }
-              }
-          } catch {
-              if (positionInput.value === draft && draft.exchange === exchange) productMessage.value = "合约同步失败，请重试。";
-          } finally {
-              contractRefreshing.value = false;
-          }
-      }
-
-      async function loadContracts(draft, reload = false) {
-      const { exchange, product } = draft;
-          const requestId = ++contractRequest;
-          // 用户可能切走再选回同一品种，只接收当前选择的最新请求。
-          const current = () => requestId === contractRequest && positionInput.value === draft
-              && draft.exchange === exchange && draft.product === product;
-      contractMessage.value = "";
-          contractsLoading.value = !contracts.value.length;
-      try {
-        const query = new URLSearchParams({ exchange, product });
-          let result = await (await request(`/api/contracts?${query}`, reload ? "POST" : "GET")).json();
-          if (!current()) return;
-          contracts.value = result.items;
-          if (result.refreshing) {
-              contractsLoading.value = !result.items.length;
-              contractMessage.value = "正在刷新合约…";
-              query.set("wait", "true");
-              result = await (await request(`/api/contracts?${query}`, "GET")).json();
-              if (!current()) return;
-              contracts.value = result.items;
-              contractMessage.value = "";
-          }
-          if (result.unavailable || result.refresh_failed) {
-              contractMessage.value = result.items.length ? "合约同步失败，当前显示本地资料。"
-                  : "合约同步失败，请重试。";
-          } else if (!result.items.length) {
-              contractMessage.value = "该品种没有可用的合约。";
-          }
-      } catch {
-        if (current()) contractMessage.value = "无法加载合约，请重试。";
-      } finally {
-        if (current()) contractsLoading.value = false;
-      }
-    }
-
-    // 切换交易所后清理旧品种及下级选择，再加载新交易所的品种。
-    function exchangeChanged() {
-      const draft = positionInput.value;
-      draft.product = "";
-      productChanged();
-      if (draft.exchange) void loadProducts(draft);
-    }
-
-    // 切换品种后清除月份、合约和旧提示，再为新品种加载合约。
-    function productChanged() {
-      const draft = positionInput.value;
-      draft.month = "";
-        monthChanged();
-      contracts.value = [];
-        productMessage.value = "";
-      contractMessage.value = "";
-      contractsLoading.value = false;
-      if (draft.product) void loadContracts(draft);
-    }
-
-      function monthChanged() {
-          positionInput.value.optionType = "";
-          optionTypeChanged();
-      }
-
-      function optionTypeChanged() {
-          positionInput.value.strike = "";
-          positionInput.value.instrument = "";
-      }
-
-    // 打开持仓表单。编辑时复制已有持仓到独立草稿，新建时使用默认值。
     function editPosition(position) {
       error.value = "";
-      products.value = [];
-      contracts.value = [];
-      productMessage.value = "";
-      contractMessage.value = "";
-      productsLoading.value = false;
-      contractsLoading.value = false;
-        positionInput.value = {
-            id: position?.id, originalContract: position, contractPickerOpen: !position,
-            exchange: "", product: "", month: "", optionType: "", strike: "", instrument: "",
-            quantity: position?.quantity ?? 1, side: position?.side ?? "long", entry_price: position?.entry_price ?? "",
-        };
-        if (!position) void loadExchanges();
-    }
-
-      function changeContract() {
-          const draft = positionInput.value;
-          draft.contractPickerOpen = true;
-      void loadExchanges();
+        return positionForm.edit(position);
     }
 
     // 根据草稿是否有 ID 选择新增或更新接口，保存成功后关闭表单。
     function savePosition() {
-        const contract = selectedContract.value;
-        if (!contract) return;
-        const {exchange, instrument} = contract;
-        const {id, side, quantity, entry_price} = positionInput.value;
+        const {draft, selectedContract} = positionForm;
+        if (!selectedContract) return;
+        const {exchange, instrument} = selectedContract;
+        const {id, side, quantity, entry_price} = draft;
       return mutate(async () => {
         await request(id ? `/api/positions/${id}` : "/api/positions", id ? "PUT" : "POST", {
           exchange, instrument, side, quantity, entry_price,
         });
-        positionInput.value = null;
+          if (positionForm.draft === draft) positionForm.close();
       });
     }
 
@@ -335,19 +360,16 @@ createApp({
         if (!window.confirm(`移除 ${positionLabel(position)}${month}的这笔持仓？`)) return;
       return mutate(async () => {
         await request(`/api/positions/${position.id}`, "DELETE");
-        if (positionInput.value?.id === position.id) positionInput.value = null;
+          if (positionForm.draft?.id === position.id) positionForm.close();
       });
     }
 
     // 将行情的八位日期格式化为年月日，其他格式交由模板原样展示。
     const displayDay = (day) => /^\d{8}$/.test(day) ? `${day.slice(0, 4)}-${day.slice(4, 6)}-${day.slice(6)}` : day;
     return {
-      state, connected, error, capitalEditing, capitalInput, positionInput, saving, connectionLabel,
+        state, connected, error, capitalEditing, capitalInput, positionForm, saving, connectionLabel,
         editCapital, saveCapital, editPosition, savePosition, removePosition, displayDay, positionLabel,
-        exchanges, products, months, availableOptionTypes, strikes, matchingContracts, selectedContract, spotQuantity,
-        productsLoading, contractsLoading, changeContract, monthChanged, optionTypeChanged,
-        metadataSyncing, metadataMessage, syncMetadata, contractRefreshing, refreshContracts,
-      productMessage, contractMessage, exchangeChanged, productChanged, loadProducts, loadContracts,
+        metadataSyncing, metadataMessage, syncMetadata,
       // 按人民币格式显示金额，缺失时显示占位符。
       money: (value) => value == null ? "—" : currency.format(value),
       // 将浮盈相对本金的比率显示为百分比。
