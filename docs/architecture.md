@@ -74,7 +74,7 @@ sequenceDiagram
     A ->> C: 解析可录入的合约
     C -->> A: 返回校验后的合约，或报告目录状态
     A ->> D: 写入持仓，再读取所有当前合约及标的
-    A ->> M: update_subscriptions 重建并去重订阅
+    A ->> M: 持仓行情订阅模块重算目标订阅
     A -->> U: 201 和持仓 ID
 
     loop /ws 已连接时按秒推送
@@ -87,13 +87,15 @@ sequenceDiagram
     end
 ```
 
-- **应用生命周期**。`lifespan()` 初始化账户表和目录、恢复已有持仓的订阅，再启动利率缓存和行情适配器。退出时关闭适配器与后台任务。
+- **应用生命周期**。`lifespan()` 初始化账户表和目录、恢复已有持仓的订阅，再启动利率缓存和行情适配器。退出时先等待目录刷新任务结束，再关闭行情适配器。
   `market.py` 负责在 CTP 重新登录后同步所需合约。
 - **表单和写入**。`GET /api/contracts/exchanges`、`GET /api/contracts/products`、`GET /api/contracts` 为表单提供选项。
   `POST /api/contracts`、`POST /api/contracts/refresh`、`POST /api/market-metadata/sync`
   支持手动刷新。`ContractCatalog` 决定何时刷新、哪些合约可新选，以及编辑持仓时是否可沿用过期或下架的原合约。
   目录按交易所首次按需导入，距上次成功超过一周时可在后台刷新，失败时可继续使用已有目录。FastAPI 把目录结果转换为 HTTP 响应。
-  `PUT /api/capital` 更新本金。编辑和删除持仓分别使用 `PUT`、`DELETE /api/positions/{position_id}`，保存后和新增一样重建订阅。
+  `PUT /api/capital` 更新本金。编辑和删除持仓分别使用 `PUT`、`DELETE /api/positions/{position_id}`。
+- **持仓行情订阅**。持仓写入、合约目录导入和标的修复在提交后触发 `position_subscriptions.py` 重算。模块串行读取已提交的持仓和合约条款并交接给行情路由。
+  手动刷新和显式等待刷新的请求在交接后返回，自动周更在后台完成交接。行情适配器异步提交订阅、获取报价。
 - **读取和显示**。`GET /api/dashboard` 和 `/ws` 共用 `dashboard_snapshot()`。浏览器使用 `/ws` 更新 Vue
   的看板状态，断线约一秒后重连。`app.js` 的 `usePositionForm()` 管理录入与编辑草稿，负责重置联动选项、读取合约目录和显示刷新进度。
   只有当前选择器内对应列表的最新请求可以填写选项和提示；关闭表单或切走后回到同一选项，旧响应也会失效。实时推送只更新看板快照。
@@ -157,12 +159,12 @@ flowchart LR
 
 ## 代码入口
 
-| 从哪里开始                 | 对应代码                                                                                                                                                                                                                                                                                                                                                        |
-|----------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| 看页面和维护表单           | [`frontend/index.html`](../frontend/index.html) 为模板，[`frontend/app.js`](../frontend/app.js) 管理状态、HTTP 与 WebSocket，[`frontend/dashboard.css`](../frontend/dashboard.css) 管理样式。[`package.json`](../frontend/package.json) 与 [`package-lock.json`](../frontend/package-lock.json) 固定前端依赖。                                                  |
-| 跟踪服务组装、接口和持久化 | [`app.py`](../dashboard/app.py) 的 `create_app()`、`lifespan()`、`update_subscriptions()` 和 `dashboard_snapshot()` 是主入口。[`database.py`](../dashboard/database.py) 管理 SQLite 连接。`app.py` 初始化 `account` 和 `positions`。`catalog.py` 初始化 `contracts`、`contract_sync`、`market_metadata`。`rates.py` 初始化 `cgb_3m_rates`。                     |
-| 跟踪行情和计算             | [`market_routing.py`](../dashboard/market_routing.py) 的 `replace_subscriptions()` 和 `snapshot()` 连接持仓与 [`market.py`](../dashboard/market.py)、[`snapshots.py`](../dashboard/snapshots.py)。[`greeks.py`](../dashboard/greeks.py) 定价，[`valuation.py`](../dashboard/valuation.py) 输出持仓及账户指标。                                                  |
-| 检查运行环境与数据源       | [`Dockerfile`](../Dockerfile)、[`compose.yaml`](../compose.yaml)、[`requirements.txt`](../requirements.txt) 和 [`requirements-dashboard.txt`](../requirements-dashboard.txt) 定义构建、运行和依赖。[`ctp_market_data_smoke.py`](../scripts/ctp_market_data_smoke.py) 由 `market-data` 容器独立运行，直连指定 SDK 前置，订阅一个合约，输出首条 Tick 后释放 SDK。 |
-| 验证端到端行为和模型       | [`test_dashboard.py`](../tests/test_dashboard.py) 用可控行情验证 API、WebSocket、目录、持久化及估值。[`test_greeks.py`](../tests/test_greeks.py) 覆盖模型、利率解析、行情配对以及看板集成。                                                                                                                                                                     |
+| 从哪里开始                 | 对应代码                                                                                                                                                                                                                                                                                                                                                                                                     |
+|----------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| 看页面和维护表单           | [`frontend/index.html`](../frontend/index.html) 为模板，[`frontend/app.js`](../frontend/app.js) 管理状态、HTTP 与 WebSocket，[`frontend/dashboard.css`](../frontend/dashboard.css) 管理样式。[`package.json`](../frontend/package.json) 与 [`package-lock.json`](../frontend/package-lock.json) 固定前端依赖。                                                                                               |
+| 跟踪服务组装、接口和持久化 | [`app.py`](../dashboard/app.py) 的 `create_app()`、`lifespan()` 和 `dashboard_snapshot()` 是主入口。持仓行情订阅由 [`position_subscriptions.py`](../dashboard/position_subscriptions.py) 管理。[`database.py`](../dashboard/database.py) 管理 SQLite 连接。`app.py` 初始化 `account` 和 `positions`。`catalog.py` 初始化 `contracts`、`contract_sync`、`market_metadata`。`rates.py` 初始化 `cgb_3m_rates`。 |
+| 跟踪行情和计算             | [`market_routing.py`](../dashboard/market_routing.py) 的 `replace_subscriptions()` 和 `snapshot()` 连接持仓与 [`market.py`](../dashboard/market.py)、[`snapshots.py`](../dashboard/snapshots.py)。[`greeks.py`](../dashboard/greeks.py) 定价，[`valuation.py`](../dashboard/valuation.py) 输出持仓及账户指标。                                                                                               |
+| 检查运行环境与数据源       | [`Dockerfile`](../Dockerfile)、[`compose.yaml`](../compose.yaml)、[`requirements.txt`](../requirements.txt) 和 [`requirements-dashboard.txt`](../requirements-dashboard.txt) 定义构建、运行和依赖。[`ctp_market_data_smoke.py`](../scripts/ctp_market_data_smoke.py) 由 `market-data` 容器独立运行，直连指定 SDK 前置，订阅一个合约，输出首条 Tick 后释放 SDK。                                              |
+| 验证端到端行为和模型       | [`test_dashboard.py`](../tests/test_dashboard.py) 用可控行情验证 API、WebSocket、目录、持久化及估值。[`test_greeks.py`](../tests/test_greeks.py) 覆盖模型、利率解析、行情配对以及看板集成。                                                                                                                                                                                                                  |
 
 架构以当前工作区代码为准。[V1 规格](spec.md) 中的当日估算盈亏和情景损益仍是需求，当前页面与 `DashboardResponse` 尚未提供这两项。

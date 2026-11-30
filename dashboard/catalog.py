@@ -207,6 +207,7 @@ class ContractCatalog:
         self._metadata_fetch = metadata_fetch
         self._seed_replay = seed_replay
         self._repair_legacy_index_underlyings = False
+        self._on_contracts_changed: Callable[[], None] | None = None
         self._metadata_lock = Lock()
         self._metadata: dict[str, list[dict[str, Any]]] = {}
         self._jobs_lock = Lock()
@@ -214,7 +215,10 @@ class ContractCatalog:
         self._retry_at: dict[str, float] = {}
         self._worker: ThreadPoolExecutor
 
-    def initialize(self, *, has_replay_position: bool = False, repair_legacy_index_underlyings: bool = False) -> None:
+    def initialize(
+        self, *, has_replay_position: bool = False, repair_legacy_index_underlyings: bool = False,
+        on_contracts_changed: Callable[[], None] | None = None,
+    ) -> None:
         # 初始化本地目录。整所合约同步由实际查询触发。
         self._repair_legacy_index_underlyings = repair_legacy_index_underlyings
         self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="openctp-catalog")
@@ -314,9 +318,11 @@ class ContractCatalog:
         self.sync_metadata()
         if self._repair_legacy_index_underlyings:
             self._repair_index_underlyings()
+        self._on_contracts_changed = on_contracts_changed
 
     def close(self) -> None:
         self._worker.shutdown()
+        self._on_contracts_changed = None
 
     def sync_metadata(self, *, force: bool = False) -> list[str]:
         if self._metadata_fetch is None:
@@ -519,11 +525,13 @@ class ContractCatalog:
             return
         codes = self._index_codes()
         with connection(self._database_path) as database:
-            database.executemany("""
+            updated = database.executemany("""
                 UPDATE contracts SET underlying = ?
                 WHERE exchange = 'CFFEX' AND product = ? AND option_type != ''
                   AND (underlying = '' OR underlying GLOB '*[^0-9]*')
-            """, [(codes[p], p) for p in products if p in codes])
+            """, [(codes[p], p) for p in products if p in codes]).rowcount
+        if updated and self._on_contracts_changed is not None:
+            self._on_contracts_changed()
 
     def _fetch_exchange(self, exchange: str) -> list[Contract]:
         # 下载一个交易所的目录。证券交易所筛选 ETF 期权，期货交易所筛选期货及期权。
@@ -576,6 +584,9 @@ class ContractCatalog:
                              VALUES (?, ?) ON CONFLICT(exchange) DO
                              UPDATE SET succeeded_at = excluded.succeeded_at
                              """, (exchange, timestamp()))
+        # 等待刷新结果的请求在已提交目录交接订阅后才返回。
+        if self._on_contracts_changed is not None:
+            self._on_contracts_changed()
 
     def contracts(self, exchange: str, product: str, *, force: bool = False, wait: bool = False) -> ContractListing:
         """查询可选合约，并报告目录同步状态。"""

@@ -1,7 +1,7 @@
 import asyncio
 import os
 from collections.abc import AsyncIterator, Mapping
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from dataclasses import asdict
 from decimal import Decimal
 from fastapi import FastAPI, HTTPException, Path, Query, Request, WebSocket, WebSocketDisconnect
@@ -12,7 +12,6 @@ from pathlib import Path as FilePath
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
-from sqlite3 import Row
 from typing import Annotated, Literal, NotRequired, cast
 
 from typing_extensions import TypedDict
@@ -25,9 +24,9 @@ from dashboard.database import connection
 from dashboard.greeks import PricingModel
 from dashboard.market import CtpReplay
 from dashboard.market_routing import (
-    ETF_SOURCE, FOUNDER_SOURCE, FUTURES_SOURCE, NANHUA_SOURCE, MarketAdapter, MarketRouter, PositionInstruments,
-    SnapshotAdapter,
+    ETF_SOURCE, FOUNDER_SOURCE, FUTURES_SOURCE, NANHUA_SOURCE, MarketAdapter, MarketRouter, SnapshotAdapter,
 )
+from dashboard.position_subscriptions import PositionSubscriptions, position_instruments
 from dashboard.rates import ChinaBondRates
 from dashboard.snapshots import OpenCTPSnapshots, SinaSnapshots
 from dashboard.valuation import PositionForValuation, UnderlyingMetric, value_account
@@ -155,11 +154,6 @@ def amount(value: Decimal | None) -> str | None:
     return format(value.normalize(), "f") if value is not None else None
 
 
-def position_instruments(row: Row) -> PositionInstruments:
-    # 把持仓查询结果转成行情路由需要的交易所、合约代码和标的代码。
-    return PositionInstruments(row["exchange"], row["instrument"], row["underlying"], row["product"])
-
-
 def create_app(
     database_path: FilePath,
     market: MarketAdapter,
@@ -180,14 +174,7 @@ def create_app(
         futures_sessions=contract_catalog.trading_sessions,
     )
 
-    def update_subscriptions() -> None:
-        # 从数据库重建当前订阅集合，供启动和持仓增删改后调用。
-        with connection(database_path) as database:
-            holdings = database.execute("""
-                SELECT DISTINCT p.exchange, p.instrument, c.underlying, c.product
-                FROM positions AS p JOIN contracts AS c USING (exchange, instrument)
-            """).fetchall()
-        market_router.replace_subscriptions(position_instruments(holding) for holding in holdings)
+    subscriptions = PositionSubscriptions(database_path, market_router)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -210,17 +197,21 @@ def create_app(
         await run_in_threadpool(
             contract_catalog.initialize, has_replay_position=has_replay_position,
             repair_legacy_index_underlyings=rates is not None,
+            on_contracts_changed=subscriptions.synchronize,
         )
-        update_subscriptions()
+        subscriptions.synchronize()
         if rates is not None:
             await run_in_threadpool(rates.start)
         try:
-            with market_router.running():
-                yield
+            with ExitStack() as market_shutdown:
+                try:
+                    market_shutdown.enter_context(market_router.running())
+                    yield
+                finally:
+                    await run_in_threadpool(contract_catalog.close)
         finally:
             if rates is not None:
                 await run_in_threadpool(rates.close)
-            await run_in_threadpool(contract_catalog.close)
 
     app = FastAPI(lifespan=lifespan)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])
@@ -392,7 +383,7 @@ def create_app(
             ).lastrowid
             if position_id is None:
                 raise RuntimeError("持仓写入未返回 ID")
-        update_subscriptions()
+        subscriptions.synchronize()
         return {"id": position_id}
 
     @app.put("/api/positions/{position_id}", status_code=204)
@@ -415,7 +406,7 @@ def create_app(
             ).rowcount
             if not updated:
                 raise HTTPException(404, "持仓已移除")
-        update_subscriptions()
+        subscriptions.synchronize()
 
     @app.delete("/api/positions/{position_id}", status_code=204)
     async def delete_position(position_id: PositionID) -> None:
@@ -424,7 +415,7 @@ def create_app(
             deleted = database.execute("DELETE FROM positions WHERE id = ?", (position_id,)).rowcount
         if not deleted:
             raise HTTPException(404, "持仓已移除")
-        update_subscriptions()
+        subscriptions.synchronize()
 
     @app.websocket("/ws")
     async def stream(websocket: WebSocket) -> None:

@@ -602,6 +602,76 @@ class DashboardTest(unittest.TestCase):
                 self.assertEqual(client.post("/api/positions", json=position).status_code, 422)
                 self.assertEqual(client.put(f"/api/positions/{holding_id}", json=position).status_code, 204)
 
+    def test_catalog_refresh_updates_subscriptions_without_a_dashboard_connection(self):
+        contract = {
+            "ExchangeID": "SHFE", "ProductID": "ag", "InstrumentID": "ag3012C9700",
+            "InstrumentName": "ag3012C9700", "ProductClass": "2", "InstLifePhase": "1",
+            "DeliveryYear": 2030, "DeliveryMonth": 12, "ExpireDate": "2030-12-15",
+            "VolumeMultiple": 15, "PriceTick": 1, "OptionsType": "1", "StrikePrice": 9700,
+            "UnderlyingInstrID": "ag3012",
+        }
+        background_subscription = Event()
+        final_fetch_started = Event()
+        release_final_fetch = Event()
+
+        class ObservedReplay(Replay):
+            def subscribe(self, instruments):
+                super().subscribe(instruments)
+                if "ag3010" in instruments:
+                    background_subscription.set()
+
+        def fetch(_endpoint, _params):
+            if contract["UnderlyingInstrID"] == "ag3009":
+                final_fetch_started.set()
+                if not release_final_fetch.wait(5):
+                    raise CatalogUnavailable
+            return [contract.copy()]
+
+        replay = ObservedReplay({
+            "ag3011": Quote("20261130", "20261130", "14:45:00", 10900, 10899, 10901),
+        })
+        with TemporaryDirectory() as directory:
+            database = Path(directory) / "account.sqlite3"
+            catalog = ContractCatalog(database, fetch)
+            with TestClient(create_app(database, replay, catalog=catalog)) as client:
+                position = {"exchange": "SHFE", "instrument": contract["InstrumentID"], "side": "long",
+                            "quantity": 1, "entry_price": "100"}
+                saved = client.post("/api/positions", json=position)
+                self.assertEqual(saved.status_code, 201)
+                self.assertEqual(replay.instruments, {contract["InstrumentID"], "ag3012"})
+
+                contract["UnderlyingInstrID"] = "ag3011"
+                refresh = client.post("/api/contracts/refresh?exchange=SHFE")
+                self.assertEqual(refresh.json(), {"failed": False})
+                self.assertEqual(replay.instruments, {contract["InstrumentID"], "ag3011"})
+                holding = client.get("/api/dashboard").json()["positions"][0]
+                self.assertEqual(holding["underlying_quote"]["last"], 10900)
+
+                path = "/api/contracts?exchange=SHFE&product=ag"
+                contract["UnderlyingInstrID"] = "ag3010"
+                with connection(database) as db:
+                    db.execute("UPDATE contract_sync SET succeeded_at = ? WHERE exchange = 'SHFE'", (time() - WEEK - 1,))
+                self.assertTrue(client.get(path).json()["refreshing"])
+                self.assertTrue(background_subscription.wait(5))
+                self.assertEqual(replay.instruments, {contract["InstrumentID"], "ag3010"})
+
+                # 等上一轮刷新完成，再让下一轮目录抓取与最后一笔持仓的删除交错。
+                self.assertEqual(client.get(path + "&wait=true").status_code, 200)
+                contract["UnderlyingInstrID"] = "ag3009"
+                with connection(database) as db:
+                    db.execute("UPDATE contract_sync SET succeeded_at = ? WHERE exchange = 'SHFE'", (time() - WEEK - 1,))
+                self.assertTrue(client.get(path).json()["refreshing"])
+                try:
+                    self.assertTrue(final_fetch_started.wait(5))
+                    holding_id = saved.json()["id"]
+                    self.assertEqual(client.delete(f"/api/positions/{holding_id}").status_code, 204)
+                    self.assertEqual(replay.instruments, set())
+                finally:
+                    release_final_fetch.set()
+                result = client.get(path + "&wait=true").json()
+                self.assertEqual(result["items"][0]["underlying"], "ag3009")
+                self.assertEqual(replay.instruments, set())
+
     def test_expired_contract_can_only_be_kept_on_its_existing_position(self):
         expiring = {
             "ExchangeID": "SHFE", "ProductID": "ag", "InstrumentID": "ag2611",
