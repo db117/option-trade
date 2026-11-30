@@ -2,8 +2,8 @@ import asyncio
 import os
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
-from dataclasses import asdict, replace
-from datetime import date, datetime, time, timedelta
+from dataclasses import asdict
+from datetime import datetime
 from decimal import Decimal
 from fastapi import FastAPI, HTTPException, Path, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
@@ -20,7 +20,7 @@ from typing_extensions import TypedDict
 
 from dashboard.catalog import CHINA, EXCHANGES, SILVER_REPLAY, CatalogItem, Contract, ContractCatalog, fetch_public, picker_product
 from dashboard.database import connection
-from dashboard.greeks import PRICING_MODELS, PricingModel
+from dashboard.greeks import PricingModel
 from dashboard.market import CtpReplay
 from dashboard.market_routing import (
     ETF_SOURCE, FOUNDER_SOURCE, FUTURES_SOURCE, NANHUA_SOURCE, MarketAdapter, MarketRouter, PositionInstruments,
@@ -28,7 +28,7 @@ from dashboard.market_routing import (
 )
 from dashboard.rates import ChinaBondRates
 from dashboard.snapshots import OpenCTPSnapshots, SinaSnapshots
-from dashboard.valuation import PositionForValuation, UnderlyingMetric, sum_position_greeks, value_account
+from dashboard.valuation import PositionForValuation, UnderlyingMetric, value_account
 
 PositionID = Annotated[int, Path(gt=0, le=2**63 - 1)]
 Symbol = Annotated[str, Query(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9_+-]+$")]
@@ -246,93 +246,65 @@ def create_app(
             """).fetchall()
         capital = capital_row["capital"] if capital_row else None
         market_snapshot = market_router.snapshot(position_instruments(position) for position in positions)
-        rows: list[DashboardPosition] = []
+        positions_with_quotes = [
+            (position, picker_product(position), quotes)
+            for position, quotes in zip(positions, market_snapshot.positions, strict=True)
+        ]
         valuation_positions = []
-        greek_groups: dict[tuple[str, str], tuple[str, list[PositionForValuation]]] = {}
-        unidentified_count = 0
-        for position, quotes in zip(positions, market_snapshot.positions, strict=True):
-            quote = quotes.quote
-            underlying_quote = quotes.underlying_quote
-            rate_day = None
-            pricing_spot = None
-            # 行情路由已经核验价格配对，这里再检查合约条款和利率，然后选择定价模型。
-            model = quotes.pricing_model
-            if (rates is not None and quote is not None and model is not None and quotes.close_time is not None
-                    and quotes.greeks_inputs is not None and position["strike"] and position["expiry"]):
-                pricing = quotes.greeks_inputs
-                at = pricing.valued_at
-                # 期限按实际自然日除以 365，定价终点采用到期日收盘时刻。
-                expiration = datetime.combine(date.fromisoformat(position["expiry"]), quotes.close_time, tzinfo=CHINA)
-                years = (expiration - at).total_seconds() / (365 * 86400)
-                # 夜盘回放在 21:00 后可以使用当天已经公布的利率曲线。
-                rate_cutoff = at.date() + timedelta(days=1) if at.time() >= time(21) else at.date()
-                interest = rates.get(rate_cutoff) if years > 0 else None
-                if interest:
-                    calculated = PRICING_MODELS[model](
-                        pricing.underlying_price, position["strike"], years, interest.annual_rate,
-                        pricing.option_price, position["option_type"],
-                    )
-                    if calculated is not None:
-                        quote = replace(quote, **asdict(calculated))
-                        # 持仓敞口使用求 Delta 时的标的价格，利率日期用于页面追溯。
-                        rate_day = interest.curve_date.isoformat()
-                        pricing_spot = pricing.underlying_price
-            valuation_position = PositionForValuation(
+        for position, product, quotes in positions_with_quotes:
+            group = None
+            if position["option_type"]:
+                group = contract_catalog.greeks_underlying(
+                    position["exchange"], position["underlying"], product, position["futures_product"],
+                )
+            valuation_positions.append(PositionForValuation(
                 side=position["side"],
                 quantity=position["quantity"],
                 multiplier=position["multiplier"],
                 entry_price=Decimal(position["entry_price"]),
-                is_option=bool(position["option_type"]),
-                quote=quote,
-                underlying_quote=underlying_quote,
-                underlying_mark=pricing_spot,
+                quotes=quotes,
+                exchange=position["exchange"],
+                option_type=position["option_type"],
                 strike=position["strike"],
-            )
-            valuation_positions.append(valuation_position)
+                expiry=position["expiry"],
+                greeks_underlying=group,
+            ))
+        valuation = value_account(
+            Decimal(capital) if capital is not None else None, valuation_positions, quote_mode=quote_mode,
+            get_rate=rates.get if rates is not None else None,
+        )
+        rows: list[DashboardPosition] = []
+        for (position, product, quotes), valued in zip(positions_with_quotes, valuation.positions, strict=True):
             position_data = dict(position)
-            futures_product = position_data.pop("futures_product")
-            product = picker_product(position)
-            exchange = position["exchange"]
-            if valuation_position.is_option:
-                group = contract_catalog.greeks_underlying(exchange, position["underlying"], product, futures_product)
-                if group is None:
-                    unidentified_count += 1
-                else:
-                    code, name = group
-                    _, legs = greek_groups.setdefault((exchange, code), (name, []))
-                    legs.append(valuation_position)
+            position_data.pop("futures_product")
             rows.append(cast(DashboardPosition, {
                 **position_data,
                 "product": product,
-                "product_name": contract_catalog.product_name(exchange, product),
+                "product_name": contract_catalog.product_name(position["exchange"], product),
                 "replay_supported": quotes.source is not None,
-                "quote_source": quotes.source if quote else None,
+                "quote_source": quotes.source if valued.quote else None,
                 "underlying_source": quotes.underlying_source,
-                "greeks_rate_date": rate_day,
-                "greeks_model": model if rate_day else None,
+                "greeks_rate_date": valued.greeks_rate_date.isoformat() if valued.greeks_rate_date else None,
+                "greeks_model": valued.greeks_model,
                 "quote_mode": quotes.mode or quote_mode,
-                "quote": asdict(quote) if quote else None,
-                "underlying_quote": asdict(underlying_quote) if underlying_quote else None,
+                "quote": asdict(valued.quote) if valued.quote else None,
+                "underlying_quote": asdict(quotes.underlying_quote) if quotes.underlying_quote else None,
+                "mark": amount(valued.mark),
+                "mark_source": valued.mark_source,
+                "pnl": amount(valued.pnl),
             }))
-        valuation = value_account(
-            Decimal(capital) if capital is not None else None, valuation_positions, quote_mode=quote_mode,
-        )
-        for row, valued in zip(rows, valuation.positions, strict=True):
-            row["mark"] = amount(valued.mark)
-            row["mark_source"] = valued.mark_source
-            row["pnl"] = amount(valued.pnl)
         greeks_by_underlying: list[DashboardGreeksGroup] = [
             {
-                "exchange": exchange,
-                "code": code,
-                "name": name,
-                "position_count": len(legs),
+                "exchange": group.exchange,
+                "code": group.code,
+                "name": group.name,
+                "position_count": group.position_count,
                 "metrics": {
                     field: {"value": amount(exposure.value), "covered_count": exposure.covered_count}
-                    for field, exposure in sum_position_greeks(legs).items()
+                    for field, exposure in group.metrics.items()
                 },
             }
-            for (exchange, code), (name, legs) in sorted(greek_groups.items())
+            for group in valuation.underlying_greeks
         ]
         return {
             "contract": asdict(SILVER_REPLAY),
@@ -353,7 +325,9 @@ def create_app(
                 "gross_leverage": amount(valuation.gross_leverage),
                 "leverage_covered_count": valuation.leverage_covered_count,
             },
-            "underlying_greeks": {"groups": greeks_by_underlying, "unidentified_count": unidentified_count},
+            "underlying_greeks": {
+                "groups": greeks_by_underlying, "unidentified_count": valuation.unidentified_count,
+            },
             "positions": rows,
         }
 

@@ -33,9 +33,9 @@ flowchart TB
     ROUTER -->|" 订阅 / Tick "| STREAM
     ROUTER -->|" 查询 / 快照 "| SNAP
     ROUTER -->|" 报价配对 "| GREEKS
-    API -->|" 估值日期 "| RATES
-    API -->|" 定价输入 "| GREEKS
-    API -->|" 报价与持仓 "| VALUE
+    API -->|" 持仓、报价与利率查询 "| VALUE
+    VALUE -->|" 估值日期 "| RATES
+    VALUE -->|" 定价输入 "| GREEKS
     CAT --> DB
     RATES --> DB
     DB <--> STORE
@@ -68,7 +68,7 @@ sequenceDiagram
     participant C as 合约目录 · catalog.py
     participant D as SQLite · database.py
     participant M as 行情路由 · market_routing.py
-    participant V as greeks.py / valuation.py
+    participant V as 估值 · valuation.py
     U ->> A: 按交易所、品种查合约
     A ->> C: 查询、按需刷新目录
     C ->> D: 读取本地合约目录
@@ -84,7 +84,7 @@ sequenceDiagram
         A ->> D: 读取本金、持仓及合约条款
         A ->> M: snapshot 选取合约与标的行情
         M -->> A: 报价、来源、状态及可用的定价输入
-        A ->> V: 根据期限和利率计算 IV 与 Greeks，汇总账户
+        A ->> V: 提供持仓、配对报价和利率查询
         V -->> A: 逐笔估值、账户汇总及标的 Greeks
         A -->> U: dashboard_snapshot 返回完整 JSON
     end
@@ -146,12 +146,12 @@ flowchart LR
 
 1. `MarketRouter.snapshot()` 从各路缓存选取报价。`greeks.py` 的 `pricing_inputs()` 检查同一交易日，并对实时或回放配对检查两条
    Tick 的时差。收盘计算用同日的两个收盘价。默认模式下商品和股指的盘中报价可用于普通估值，当前盘中本地 Greeks 留空。
-2. `app.py` 将可用的行情配对、合约行权价、到期日、收盘时刻和中债利率交给 `greeks.py`。ETF 和股指现货期权采用零分红
-   Black-Scholes，商品期货期权采用美式二叉树估算。缺少有效配对、利率或无法反解 IV 时，当前本地 Greeks
-   留空。[定价输入口径](greeks-inputs.md)
-3. `valuation.py` 优先用有效买卖中间价计算逐笔浮动盈亏，`latest` 在盘口不可用时可回退到最近价。总持仓杠杆率以逐笔绝对敞口之和除以估算账户权益，期权敞口使用
-   Delta 和标的价，期货及 ETF 现货使用价格乘实际单位数。标的 Greeks 按 ETF、指数或商品品种聚合，缺值时返回覆盖笔数。`app.py`
-   将这些结果连同行情来源与时间组装进快照。
+2. `app.py` 将持仓和行情路由结果交给 `valuation.py`，同时提供合约目录识别的标的和中债利率查询。`valuation.py` 计算期限和利率截止日期，
+   再调用 `greeks.py` 定价。ETF 和股指现货期权采用零分红 Black-Scholes，商品期货期权采用美式二叉树估算。
+   缺少有效配对、利率或无法反解 IV 时，当前本地 Greeks 留空。[定价输入口径](greeks-inputs.md)
+3. `valuation.py` 优先用有效买卖中间价计算逐笔浮动盈亏，`latest` 在盘口不可用时可回退到最近价。总持仓杠杆率以逐笔绝对敞口之和除以估算账户权益。
+   期权敞口使用 Delta 和标的价，本地计算时沿用求 Delta 的标的价。期货及 ETF 现货使用价格乘实际单位数。
+   标的 Greeks 按 ETF、指数或商品品种聚合，缺值时返回覆盖笔数。`app.py` 将这些结果连同行情来源与时间组装进快照。
 
 ## 代码入口
 
