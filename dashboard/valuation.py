@@ -84,10 +84,10 @@ def value_account(
             exposures.append(exposure)
 
     count = len(valued_positions)
-    # 空仓浮盈为零。有持仓但全部缺报价时，浮盈不可用。
-    total = sum(pnl_values, Decimal(0)) if pnl_values or not count else None
+    # 账户汇总需要全部持仓的价格，单笔有价的持仓照常估值。
+    total = sum(pnl_values, Decimal(0)) if len(pnl_values) == count else None
     estimated_equity = None
-    if capital is not None and total is not None and len(pnl_values) == count:
+    if capital is not None and total is not None:
         estimated_equity = capital + total
     gross_exposure = sum(exposures, Decimal(0)) if len(exposures) == count else None
     gross_leverage = None

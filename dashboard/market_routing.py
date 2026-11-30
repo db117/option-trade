@@ -2,18 +2,18 @@ from collections.abc import Iterable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, time, timedelta
-from zoneinfo import ZoneInfo
 from typing import Protocol
+from zoneinfo import ZoneInfo
 
 from dashboard.catalog import SECURITIES_EXCHANGES
 from dashboard.market import Quote
-
 
 FUTURES_SOURCE = "SimNow"
 ETF_SOURCE = "OpenCTP TTS"
 NANHUA_SOURCE = "南华期货"
 FOUNDER_SOURCE = "方正中期"
 _SNAPSHOT_SOURCE = "新浪财经"
+_OPENCTP = "OpenCTP"
 _FUTURES = "futures"
 _ETF = "etf"
 _CHINA = ZoneInfo("Asia/Shanghai")
@@ -48,6 +48,7 @@ class PositionQuotes:
     quote: Quote | None
     underlying_quote: Quote | None
     mode: str | None = None
+    underlying_source: str | None = None
 
 
 @dataclass(frozen=True)
@@ -90,14 +91,20 @@ def _fresh_etf_quote(quote: Quote, now: datetime) -> bool:
     return -timedelta(seconds=1) <= now - stamp <= _ETF_MAX_QUOTE_AGE
 
 
+def _has_price(quote):
+    return quote.last is not None or (quote.bid is not None and quote.ask is not None and quote.bid <= quote.ask)
+
+
 class MarketRouter:
     def __init__(
         self, futures: _MarketAdapter, *, etf: _MarketAdapter | None = None, mode: str,
-        etf_live: Mapping[str, _MarketAdapter] | None = None,
+            etf_live: Mapping[str, _MarketAdapter] | None = None, etf_sessions=None, openctp_snapshots=None,
     ):
         # 登记各路行情适配器、来源名称和数字代码标的的订阅能力。
         self._mode = mode
         self._etf_live = dict(etf_live or {})
+        self._etf_sessions = etf_sessions
+        self._openctp = openctp_snapshots if mode == "latest" else None
         latest = mode == "latest"
         self._feeds = {
             _FUTURES: _Feed(futures, _SNAPSHOT_SOURCE if latest else FUTURES_SOURCE, "期货／股指", latest),
@@ -133,6 +140,9 @@ class MarketRouter:
             for adapter in self._etf_live.values():
                 adapter.start()
                 shutdown.callback(adapter.close)
+            if self._openctp is not None:
+                self._openctp.start()
+                shutdown.callback(self._openctp.close)
             yield
 
     def snapshot(self, positions: Iterable[PositionInstruments]) -> MarketSnapshot:
@@ -144,7 +154,30 @@ class MarketRouter:
             snapshots[key] = quotes
             statuses[key] = FeedStatus(feed.source, feed.market, self._mode, status)
 
-        live_etf = self._live_etf_quotes()
+        now = datetime.now(_CHINA)
+        positions = list(positions)
+        exchange_by_instrument = {
+            code: position.exchange for position in positions if position.exchange in SECURITIES_EXCHANGES
+            for code in (position.instrument, position.underlying) if code
+        }
+        live_etf = self._live_etf_quotes(now, exchange_by_instrument)
+        openctp = {}
+        snapshot_status = "idle"
+        if self._openctp is not None:
+            needed = {
+                (position.exchange, position.instrument) for position in positions
+                if position.exchange in SECURITIES_EXCHANGES and (
+                        position.instrument not in live_etf or not _has_price(live_etf[position.instrument][1])
+                )
+            }
+            needed.update(
+                (position.exchange, position.underlying) for position in positions
+                if position.exchange in SECURITIES_EXCHANGES and position.underlying and (
+                        position.underlying not in live_etf or live_etf[position.underlying][1].last is None
+                )
+            )
+            if needed:
+                snapshot_status, openctp = self._openctp.get(needed)
         routed_quotes = []
         etf_sources = set()
         for position in positions:
@@ -157,38 +190,56 @@ class MarketRouter:
             quote = quotes.get(position.instrument)
             underlying = quotes.get(position.underlying)
             source, mode = feed_status.source, self._mode
+            underlying_source = None
             if key == _ETF:
-                if position.instrument in live_etf:
+                greeks = quote
+                if self._openctp is not None:
+                    source = _OPENCTP
+                    quote = openctp.get((position.exchange, position.instrument))
+                    underlying = openctp.get((position.exchange, position.underlying))
+                    underlying_source = _OPENCTP if underlying else None
+                    # 离线快照的采集时间可能晚于收盘，Greeks 按报价所属交易日匹配。
+                    if quote is not None and greeks is not None and quote.trading_day == greeks.trading_day:
+                        quote = replace(quote, delta=greeks.delta, gamma=greeks.gamma,
+                                        theta=greeks.theta, vega=greeks.vega)
+                if position.instrument in live_etf and _has_price(live_etf[position.instrument][1]):
                     source, live_quote = live_etf[position.instrument]
                     mode = "live"
-                    # 新浪 Greeks 只有在同日报价和成交价一致时才补入实时报价。
-                    if quote is not None and quote.action_day == live_quote.action_day and quote.last == live_quote.last:
-                        live_quote = replace(live_quote, delta=quote.delta, gamma=quote.gamma,
-                                             theta=quote.theta, vega=quote.vega)
+                    # Greeks 无独立时间戳，用同批新浪报价判断快照是否近期更新。
+                    if greeks is not None and _fresh_etf_quote(greeks, now):
+                        live_quote = replace(live_quote, delta=greeks.delta, gamma=greeks.gamma,
+                                             theta=greeks.theta, vega=greeks.vega)
                     quote = live_quote
-                if position.underlying in live_etf:
-                    _, underlying = live_etf[position.underlying]
+                if position.underlying in live_etf and live_etf[position.underlying][1].last is not None:
+                    underlying_source, underlying = live_etf[position.underlying]
                 if quote is not None:
                     etf_sources.add(source)
-            routed_quotes.append(PositionQuotes(source, quote, underlying, mode))
+            routed_quotes.append(PositionQuotes(source, quote, underlying, mode, underlying_source))
 
         if etf_sources.intersection(self._etf_live):
-            sources = [source for source in (*self._etf_live, _SNAPSHOT_SOURCE) if source in etf_sources]
+            sources = [source for source in
+                       (*self._etf_live, _OPENCTP if self._openctp is not None else _SNAPSHOT_SOURCE) if
+                       source in etf_sources]
             statuses[_ETF] = replace(statuses[_ETF], source=" / ".join(sources), mode="live", status="connected")
+        elif self._openctp is not None and _ETF in statuses:
+            statuses[_ETF] = replace(statuses[_ETF], source=_OPENCTP, status=snapshot_status)
         return MarketSnapshot(statuses[_FUTURES], tuple(statuses.values()), routed_quotes)
 
-    def _live_etf_quotes(self) -> dict[str, tuple[str, Quote]]:
+    def _live_etf_quotes(self, now: datetime, exchanges) -> dict[str, tuple[str, Quote]]:
         if not self._etf_live:
             return {}
-        now = datetime.now(_CHINA)
-        if now.weekday() >= 5 or not any(start <= now.time() < end for start, end in _ETF_SESSIONS):
+        if now.weekday() >= 5:
             return {}
+        sessions = self._etf_sessions() if self._etf_sessions else {}
         selected = {}
         for source, adapter in self._etf_live.items():
             status, quotes = adapter.snapshot()
             if status not in {"connected", "subscription_error"}:
                 continue
             for code, quote in quotes.items():
-                if code not in selected and _fresh_etf_quote(quote, now):
+                trading_hours = sessions.get(exchanges.get(code))
+                hours = (_ETF_SESSIONS[0], *trading_hours) if trading_hours else _ETF_SESSIONS
+                if (code not in selected and _has_price(quote) and _fresh_etf_quote(quote, now)
+                        and any(start <= now.time() < end for start, end in hours)):
                     selected[code] = (source, quote)
         return selected

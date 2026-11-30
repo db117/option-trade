@@ -223,3 +223,10 @@ PRODUCTS = {
         "159922": "中证500ETF期权",
     },
 }
+
+ETF_SPOT_PRODUCTS = {
+    exchange: {f"{code}_spot": name.removesuffix("期权") + "现货" for code, name in PRODUCTS[exchange].items()}
+    for exchange in ("SSE", "SZSE")
+}
+for exchange, spot_products in ETF_SPOT_PRODUCTS.items():
+    PRODUCTS[exchange].update(spot_products)

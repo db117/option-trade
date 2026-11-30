@@ -112,10 +112,20 @@ td small { display: block; margin-top: 5px; }
 .contract-picker fieldset { min-width: 0; margin: 0; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px 12px; }
 .contract-picker legend { padding-inline: 4px; font-size: 14px; font-weight: 650; }
 .picker-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-.picker-fields select { width: 100%; }
+
+.picker-fields input, .picker-fields select {
+    width: 100%;
+}
 .picker-message { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin-top: 6px; }
 .picker-message button { margin: 0; font-size: 12px; }
-.contract-picker > small { grid-column: 1 / -1; }
+
+.contract-summary {
+    grid-column: 1 / -1;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 10px;
+}
 label { display: grid; gap: 5px; font-size: 14px; }
 input, select { min-height: 35px; width: 172px; border: 1px solid #a8bdb3; border-radius: 6px; padding: 5px 8px; background: #fff; color: inherit; }
 .error { margin-bottom: 16px; padding: 12px 16px; border: 1px solid #e6b4b3; border-radius: 6px; background: #fff4f3; color: #8a2929; }

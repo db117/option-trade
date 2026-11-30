@@ -1,15 +1,18 @@
 import logging
 import math
 import re
+import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime
-from threading import Condition, Thread
+from threading import Condition, Lock, Thread
+from time import monotonic
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
+from dashboard.catalog import CatalogUnavailable, fetch_public
 from dashboard.market import Quote, valid_price
-
 
 logger = logging.getLogger(__name__)
 CHINA = ZoneInfo("Asia/Shanghai")
@@ -90,15 +93,14 @@ def finite_number(raw):
     return value if math.isfinite(value) else None
 
 
-def sina_etf_greeks(fields, last):
-    # 提取通过校验的 ETF 期权 Greeks 字段。无法确认同批报价时返回空字典。
+def sina_etf_greeks(fields):
+    # 同一合约的 Greeks 和行情独立更新，成交价可以不同。
     try:
         volatility = price(fields[9])
         greeks_last = price(fields[14])
     except IndexError:
         return {}
-    # Greeks 没有独立时间戳，只采用同批最新价一致且隐含波动率有效的记录。
-    if last is None or greeks_last != last or volatility is None:
+    if greeks_last is None or volatility is None:
         return {}
     delta, gamma, theta, vega = map(finite_number, fields[5:9])
     return {
@@ -127,7 +129,7 @@ def fetch_sina(symbols):
         parsed = parse_quote(symbol, records.get(symbol, []))
         if parsed is not None:
             if symbol in greeks:
-                parsed = replace(parsed, **sina_etf_greeks(records.get(greeks[symbol], []), parsed.last))
+                parsed = replace(parsed, **sina_etf_greeks(records.get(greeks[symbol], [])))
             quotes[symbol] = parsed
     return quotes
 
@@ -208,3 +210,72 @@ class SinaSnapshots:
                 if requested == self._codes:
                     self._status = "error" if failed else "connected" if quotes else "no_quotes"
                     self._changed.wait(self._interval)
+
+
+class OpenCTPSnapshots:
+    def __init__(self, fetch=fetch_public):
+        self._fetch = fetch
+        self._lock = Lock()
+        self._quotes = {}
+        self._retry_at = {}
+        self._job = None
+
+    def start(self):
+        self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="openctp-prices")
+        self._job = None
+
+    def close(self):
+        self._worker.shutdown()
+
+    def get(self, instruments):
+        """Return cached quotes and schedule a batch only for prices requested by valuation."""
+        with self._lock:
+            due = sorted(key for key in instruments if monotonic() >= self._retry_at.get(key, 0))
+            if due and (self._job is None or self._job.done()):
+                self._job = self._worker.submit(self._load, due[:40])
+            status = "connecting" if self._job and not self._job.done() else "no_quotes"
+            quotes = {key: self._quotes[key] for key in instruments if key in self._quotes}
+            return ("connected" if quotes else status), quotes
+
+    def _load(self, keys):
+        try:
+            rows = self._fetch("prices", {
+                "markets": ",".join(sorted({exchange for exchange, _ in keys})),
+                "instruments": ",".join(sorted({code for _, code in keys})),
+            })
+        except CatalogUnavailable:
+            rows = []
+        quotes = {}
+        allowed = set(keys)
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            key = row.get("ExchangeID"), row.get("InstrumentID")
+            if not all(isinstance(value, str) for value in key) or key not in allowed:
+                continue
+            price = None
+            for field in ("LastPrice", "ClosePrice", "SettlementPrice"):
+                value = row.get(field)
+                if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value < sys.float_info.max:
+                    price = valid_price(value)
+                    if price is not None:
+                        break
+            if price is None:
+                continue
+            try:
+                trading_day = datetime.fromisoformat(row["TradingDay"]).strftime("%Y%m%d")
+                action_day = datetime.fromisoformat(row.get("UpdateDate") or row["TradingDay"]).strftime("%Y%m%d")
+                update_time = row.get("UpdateTime") or ""
+                if update_time:
+                    datetime.strptime(update_time, "%H:%M:%S")
+            except (KeyError, TypeError, ValueError):
+                continue
+            incoming = Quote(action_day, trading_day, update_time, price, None, None)
+            if key not in quotes or at_least_as_recent(incoming, quotes[key]):
+                quotes[key] = incoming
+        with self._lock:
+            for key in keys:
+                incoming, previous = quotes.get(key), self._quotes.get(key)
+                if incoming and (previous is None or at_least_as_recent(incoming, previous)):
+                    self._quotes[key] = incoming
+                self._retry_at[key] = monotonic() + (300 if incoming else 60)

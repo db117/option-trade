@@ -9,6 +9,7 @@ const greekFields = [
   {label: "Theta", key: "theta"},
   {label: "Vega", key: "vega"},
 ];
+const optionTypes = {"1": "Call", "2": "Put"};
 const percent = new Intl.NumberFormat("zh-CN", { style: "percent", maximumFractionDigits: 2 });
 const statuses = {
   connecting: "连接中",
@@ -24,6 +25,14 @@ const snapshotStatuses = {
   error: "更新失败",
   no_quotes: "暂无报价",
 };
+
+function positionLabel(position) {
+    const name = position.product_name?.replace(/(?:看涨|看跌|股指)?期权$/, "")
+        || position.underlying || position.name;
+    const type = optionTypes[position.option_type];
+    const strike = position.strike == null ? "" : decimal.format(position.strike);
+    return [name, type, strike].filter(Boolean).join(" ");
+}
 
 createApp({
   // 初始化看板状态、持仓录入草稿和模板需要的操作。
@@ -41,7 +50,11 @@ createApp({
     const contractMessage = ref("");
     const productsLoading = ref(false);
     const contractsLoading = ref(false);
+      const contractRefreshing = ref(false);
+      const metadataSyncing = ref(false);
+      const metadataMessage = ref("");
     const saving = ref(false);
+      let contractRequest = 0;
     let socket;
     let retry;
     let stopped = false;
@@ -51,12 +64,27 @@ createApp({
       const labels = feed.mode === "latest" ? snapshotStatuses : statuses;
       return labels[feed.status] ?? "等待报价";
     }
-    // 从当前品种的合约中提取月份选项，合并重复月份。
-    const months = computed(() => [...new Set(contracts.value.map((item) => item.month))]);
-    // 合约下拉只显示当前所选月份的合约。
-    const listedContracts = computed(() => contracts.value.filter((item) => item.month === positionInput.value?.month));
-    // 用草稿的合约代码找出当前选项，供显示合约详情和判断能否保存。
-    const selectedContract = computed(() => listedContracts.value.find((item) => item.instrument === positionInput.value?.instrument));
+
+      const months = computed(() => [...new Set(contracts.value.map((item) => item.month).filter(Boolean))]);
+      const monthlyContracts = computed(() => contracts.value.filter((item) => item.month === positionInput.value?.month));
+      const availableOptionTypes = computed(() => [...new Set(monthlyContracts.value.map((item) => item.option_type).filter(Boolean))].sort());
+      const optionContracts = computed(() => monthlyContracts.value.filter((item) => item.option_type === positionInput.value?.optionType));
+      const strikes = computed(() => [...new Set(optionContracts.value.map((item) => item.strike).filter((strike) => strike != null))]
+          .sort((left, right) => left - right));
+      const matchingContracts = computed(() => {
+          if (!availableOptionTypes.value.length) return monthlyContracts.value;
+          const strike = positionInput.value.strike.trim();
+          if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(strike) || !positionInput.value.optionType) return [];
+          return optionContracts.value.filter((item) => item.strike === Number(strike));
+      });
+      const selectedContract = computed(() => {
+          const draft = positionInput.value;
+          if (!draft?.contractPickerOpen) return draft?.originalContract;
+          const matches = matchingContracts.value;
+          return matches.length === 1 ? matches[0] : matches.find((item) => item.instrument === draft.instrument);
+      });
+      const spotQuantity = computed(() => (positionInput.value?.contractPickerOpen
+          ? positionInput.value.product : selectedContract.value?.product)?.endsWith("_spot"));
 
     // 发送 HTTP 请求，有请求体时编码为 JSON，失败时优先显示后端消息。
     async function request(path, method, body) {
@@ -136,6 +164,25 @@ createApp({
       }
     }
 
+      async function syncMetadata() {
+          metadataSyncing.value = true;
+          metadataMessage.value = "";
+          try {
+              const result = await (await request("/api/market-metadata/sync", "POST")).json();
+              const names = {markets: "交易所", products: "品种", times: "交易时段"};
+              metadataMessage.value = result.failed.length
+                  ? `${result.failed.map(key => names[key]).join("、")}同步失败，继续使用本地资料。`
+                  : "基础资料已同步。";
+              exchanges.value = [];
+              await loadExchanges();
+              if (positionInput.value?.exchange) await loadProducts(positionInput.value);
+          } catch {
+              metadataMessage.value = "基础资料同步失败，请重试。";
+          } finally {
+              metadataSyncing.value = false;
+          }
+      }
+
     // 根据草稿中的交易所加载品种，并更新该下拉的加载和错误状态。
     async function loadProducts(draft) {
       const exchange = draft.exchange;
@@ -157,20 +204,55 @@ createApp({
     }
 
     // 加载当前交易所和品种的合约，向用户提示本地目录是否可用。
-    async function loadContracts(draft) {
+      async function refreshContracts(draft) {
+          const exchange = draft.exchange;
+          contractRefreshing.value = true;
+          try {
+              if (draft.product) {
+                  await loadContracts(draft, true);
+              } else {
+                  const query = new URLSearchParams({exchange});
+                  const result = await (await request(`/api/contracts/refresh?${query}`, "POST")).json();
+                  if (positionInput.value === draft && draft.exchange === exchange) {
+                      await loadProducts(draft);
+                      productMessage.value = result.failed ? "合约同步失败，请重试。" : "合约已刷新。";
+                  }
+              }
+          } catch {
+              if (positionInput.value === draft && draft.exchange === exchange) productMessage.value = "合约同步失败，请重试。";
+          } finally {
+              contractRefreshing.value = false;
+          }
+      }
+
+      async function loadContracts(draft, reload = false) {
       const { exchange, product } = draft;
-      // 请求期间用户可以切换品种或关闭表单，只接收仍对应当前选择的结果。
-      const current = () => positionInput.value === draft && draft.exchange === exchange && draft.product === product;
-      contracts.value = [];
+          const requestId = ++contractRequest;
+          // 用户可能切走再选回同一品种，只接收当前选择的最新请求。
+          const current = () => requestId === contractRequest && positionInput.value === draft
+              && draft.exchange === exchange && draft.product === product;
       contractMessage.value = "";
-      contractsLoading.value = true;
+          contractsLoading.value = !contracts.value.length;
       try {
         const query = new URLSearchParams({ exchange, product });
-        const result = await (await request(`/api/contracts?${query}`, "GET")).json();
-        if (!current()) return;
-        contracts.value = result.items;
-        contractMessage.value = result.unavailable ? "OpenCTP 暂不可用。当前显示本地可用的合约。"
-          : result.items.length ? "" : "该品种没有可用的合约。";
+          let result = await (await request(`/api/contracts?${query}`, reload ? "POST" : "GET")).json();
+          if (!current()) return;
+          contracts.value = result.items;
+          if (result.refreshing) {
+              contractsLoading.value = !result.items.length;
+              contractMessage.value = "正在刷新合约…";
+              query.set("wait", "true");
+              result = await (await request(`/api/contracts?${query}`, "GET")).json();
+              if (!current()) return;
+              contracts.value = result.items;
+              contractMessage.value = "";
+          }
+          if (result.unavailable || result.refresh_failed) {
+              contractMessage.value = result.items.length ? "合约同步失败，当前显示本地资料。"
+                  : "合约同步失败，请重试。";
+          } else if (!result.items.length) {
+              contractMessage.value = "该品种没有可用的合约。";
+          }
       } catch {
         if (current()) contractMessage.value = "无法加载合约，请重试。";
       } finally {
@@ -190,12 +272,23 @@ createApp({
     function productChanged() {
       const draft = positionInput.value;
       draft.month = "";
-      draft.instrument = "";
+        monthChanged();
       contracts.value = [];
+        productMessage.value = "";
       contractMessage.value = "";
       contractsLoading.value = false;
       if (draft.product) void loadContracts(draft);
     }
+
+      function monthChanged() {
+          positionInput.value.optionType = "";
+          optionTypeChanged();
+      }
+
+      function optionTypeChanged() {
+          positionInput.value.strike = "";
+          positionInput.value.instrument = "";
+      }
 
     // 打开持仓表单。编辑时复制已有持仓到独立草稿，新建时使用默认值。
     function editPosition(position) {
@@ -206,21 +299,26 @@ createApp({
       contractMessage.value = "";
       productsLoading.value = false;
       contractsLoading.value = false;
-      positionInput.value = position ? {
-        id: position.id, exchange: position.exchange, product: position.product, month: position.month,
-        instrument: position.instrument, quantity: position.quantity, side: position.side, entry_price: position.entry_price,
-      } : { exchange: "", product: "", month: "", instrument: "", quantity: 1, side: "long", entry_price: "" };
+        positionInput.value = {
+            id: position?.id, originalContract: position, contractPickerOpen: !position,
+            exchange: "", product: "", month: "", optionType: "", strike: "", instrument: "",
+            quantity: position?.quantity ?? 1, side: position?.side ?? "long", entry_price: position?.entry_price ?? "",
+        };
+        if (!position) void loadExchanges();
+    }
+
+      function changeContract() {
+          const draft = positionInput.value;
+          draft.contractPickerOpen = true;
       void loadExchanges();
-      if (position) {
-        void loadProducts(positionInput.value);
-        void loadContracts(positionInput.value);
-      }
     }
 
     // 根据草稿是否有 ID 选择新增或更新接口，保存成功后关闭表单。
     function savePosition() {
-      if (!selectedContract.value) return;
-      const { id, exchange, instrument, side, quantity, entry_price } = positionInput.value;
+        const contract = selectedContract.value;
+        if (!contract) return;
+        const {exchange, instrument} = contract;
+        const {id, side, quantity, entry_price} = positionInput.value;
       return mutate(async () => {
         await request(id ? `/api/positions/${id}` : "/api/positions", id ? "PUT" : "POST", {
           exchange, instrument, side, quantity, entry_price,
@@ -231,7 +329,8 @@ createApp({
 
     // 确认后移除持仓。若该持仓正在编辑，一并关闭对应表单。
     function removePosition(position) {
-      if (!window.confirm(`移除 ${position.instrument} 的这笔持仓？`)) return;
+        const month = position.month ? `（${position.month}）` : "";
+        if (!window.confirm(`移除 ${positionLabel(position)}${month}的这笔持仓？`)) return;
       return mutate(async () => {
         await request(`/api/positions/${position.id}`, "DELETE");
         if (positionInput.value?.id === position.id) positionInput.value = null;
@@ -242,8 +341,10 @@ createApp({
     const displayDay = (day) => /^\d{8}$/.test(day) ? `${day.slice(0, 4)}-${day.slice(4, 6)}-${day.slice(6)}` : day;
     return {
       state, connected, error, capitalEditing, capitalInput, positionInput, saving, connectionLabel,
-      editCapital, saveCapital, editPosition, savePosition, removePosition, displayDay,
-      exchanges, products, months, listedContracts, selectedContract, productsLoading, contractsLoading,
+        editCapital, saveCapital, editPosition, savePosition, removePosition, displayDay, positionLabel,
+        exchanges, products, months, availableOptionTypes, strikes, matchingContracts, selectedContract, spotQuantity,
+        productsLoading, contractsLoading, changeContract, monthChanged, optionTypeChanged,
+        metadataSyncing, metadataMessage, syncMetadata, contractRefreshing, refreshContracts,
       productMessage, contractMessage, exchangeChanged, productChanged, loadProducts, loadContracts,
       // 按人民币格式显示金额，缺失时显示占位符。
       money: (value) => value == null ? "—" : currency.format(value),

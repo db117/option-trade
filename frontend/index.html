@@ -20,6 +20,12 @@
 
       <main>
         <div v-if="error" class="error" role="alert">{{ error }}</div>
+          <div class="picker-message">
+              <button type="button" class="text-button" :disabled="metadataSyncing" @click="syncMetadata">
+                  {{ metadataSyncing ? '正在同步…' : '手动同步基础资料' }}
+              </button>
+              <small v-if="metadataMessage" role="status">{{ metadataMessage }}</small>
+          </div>
         <div class="overview" aria-label="账户概要">
           <section class="card">
             <span>账户本金</span>
@@ -67,7 +73,7 @@
           </div>
           <form v-if="positionInput" class="form position-form" @submit.prevent="savePosition">
             <div class="contract-picker">
-              <fieldset :disabled="saving">
+                <fieldset v-if="positionInput.contractPickerOpen" :disabled="saving">
                 <legend>交易所与品种</legend>
                 <div class="picker-fields">
                   <label>交易所
@@ -79,53 +85,103 @@
                   <label>品种
                     <select v-model="positionInput.product" required :disabled="!positionInput.exchange || productsLoading" @change="productChanged">
                       <option disabled value="">{{ productsLoading ? '正在加载…' : '请选择品种' }}</option>
-                      <option v-for="product in products" :key="product.code" :value="product.code">{{ product.name }}（{{ product.code }}）</option>
+                        <option v-for="product in products" :key="product.code" :value="product.code">{{
+                                product.name
+                            }}（{{ product.code.replace(/_spot$/, '') }}）
+                        </option>
                     </select>
                   </label>
                 </div>
-                <div v-if="productMessage" class="picker-message" role="status">
-                  <small>{{ productMessage }}</small>
-                  <button type="button" class="text-button" @click="loadProducts(positionInput)">重新加载品种</button>
+                    <div v-if="positionInput.exchange" class="picker-message">
+                        <small v-if="productMessage" role="status">{{ productMessage }}</small>
+                        <button type="button" class="text-button"
+                                :disabled="contractsLoading || contractRefreshing"
+                                @click="refreshContracts(positionInput)">{{
+                                contractRefreshing ? '正在刷新…' : '刷新合约'
+                            }}
+                        </button>
+                        <button v-if="productMessage" type="button" class="text-button"
+                                @click="loadProducts(positionInput)">重新加载品种
+                        </button>
                 </div>
               </fieldset>
-              <fieldset :disabled="saving">
-                <legend>月份与合约</legend>
+                <fieldset
+                        v-if="positionInput.contractPickerOpen && positionInput.product && (!spotQuantity || contractMessage)"
+                        :disabled="saving">
+                    <legend>合约条件</legend>
                 <div class="picker-fields">
-                  <label>合约月份
-                    <select v-model="positionInput.month" required :disabled="!positionInput.product || contractsLoading" @change="positionInput.instrument = ''">
+                    <label v-if="!spotQuantity">合约月份
+                        <select v-model="positionInput.month" required :disabled="contractsLoading || !months.length"
+                                @change="monthChanged">
                       <option disabled value="">{{ contractsLoading ? '正在加载…' : '请选择月份' }}</option>
                       <option v-for="month in months" :key="month" :value="month">{{ month }}</option>
                     </select>
                   </label>
-                  <label>合约
-                    <select v-model="positionInput.instrument" required :disabled="!positionInput.month || contractsLoading">
+                    <label v-if="availableOptionTypes.length">认购／认沽
+                        <select v-model="positionInput.optionType" required @change="optionTypeChanged">
+                            <option disabled value="">请选择认购或认沽</option>
+                            <option v-for="type in availableOptionTypes" :key="type" :value="type">
+                                {{ {'1': '认购（看涨）', '2': '认沽（看跌）'}[type] || type }}
+                            </option>
+                        </select>
+                    </label>
+                    <label v-if="positionInput.optionType">行权价
+                        <input v-model.trim="positionInput.strike" list="position-strikes" inputmode="decimal" required
+                               autocomplete="off" @input="positionInput.instrument = ''">
+                        <datalist id="position-strikes">
+                            <option v-for="strike in strikes" :key="strike" :value="strike"></option>
+                        </datalist>
+                    </label>
+                    <label v-if="positionInput.strike && !matchingContracts.length && strikes.length">可选行权价
+                        <select :value="''" @change="positionInput.strike = $event.target.value">
+                            <option disabled value="">请选择行权价</option>
+                            <option v-for="strike in strikes" :key="strike" :value="strike">{{ strike }}</option>
+                        </select>
+                    </label>
+                    <label v-if="matchingContracts.length > 1">确认合约
+                        <select v-model="positionInput.instrument" required>
                       <option disabled value="">请选择合约</option>
-                      <option v-for="contract in listedContracts" :key="contract.instrument" :value="contract.instrument">
+                            <option v-for="contract in matchingContracts" :key="contract.instrument"
+                                    :value="contract.instrument">
                         {{ contract.instrument }}{{ contract.name === contract.instrument ? '' : ' · ' + contract.name }}
+                                · 乘数 {{ contract.multiplier }}
                       </option>
                     </select>
                   </label>
                 </div>
-                <div v-if="contractMessage" class="picker-message" role="status">
-                  <small>{{ contractMessage }}</small>
-                  <button type="button" class="text-button" @click="loadContracts(positionInput)">重新加载合约</button>
-                </div>
+                    <small v-if="positionInput.optionType && !strikes.length && !contractsLoading"
+                           class="picker-message" role="status">该条件下没有可用的行权价。</small>
+                    <small v-else-if="positionInput.strike && !matchingContracts.length && !contractsLoading"
+                           class="picker-message" role="status">没有匹配该行权价的合约，请从可选行权价中选择。</small>
+                    <small v-if="contractMessage" class="picker-message" role="status">{{ contractMessage }}</small>
               </fieldset>
-              <small v-if="selectedContract">
-                <span v-if="selectedContract.expiry">最后交易日 {{ selectedContract.expiry }}</span>
-                <span v-if="selectedContract.underlying"> · 标的 {{ selectedContract.underlying }}</span>
-                  <span v-if="selectedContract.option_type && selectedContract.strike != null"> · 行权价 {{
-                          quoteNumber(selectedContract.strike)
-                      }}</span>
-                · 合约乘数 {{ selectedContract.multiplier }}
-              </small>
+                <div v-if="selectedContract || positionInput.originalContract" class="contract-summary">
+                    <small v-if="selectedContract">
+                        <b>{{ selectedContract.name }}</b>
+                        <span v-if="selectedContract.name !== selectedContract.instrument"> · {{
+                                selectedContract.instrument
+                            }}</span>
+                        <span v-if="selectedContract.expiry"> · 最后交易日 {{ selectedContract.expiry }}</span>
+                        <span v-if="selectedContract.strike != null && selectedContract.option_type"> · 行权价 {{
+                                selectedContract.strike
+                            }}</span>
+                        · 合约乘数 {{ selectedContract.multiplier }}
+                    </small>
+                    <button v-if="positionInput.originalContract && !positionInput.contractPickerOpen" type="button"
+                            class="text-button" :disabled="saving" @click="changeContract">更换合约
+                    </button>
+                    <button v-else-if="positionInput.originalContract" type="button" class="text-button"
+                            :disabled="saving" @click="positionInput.contractPickerOpen = false">保留原合约
+                    </button>
+                </div>
             </div>
             <label>方向
               <select v-model="positionInput.side">
                 <option value="long">买入</option><option value="short">卖出</option>
               </select>
             </label>
-            <label>数量（手）<input v-model="positionInput.quantity" required type="number" min="1" step="1"></label>
+              <label>{{ spotQuantity ? '数量（股）' : '数量（手）' }}<input v-model="positionInput.quantity" required
+                                                                        type="number" min="1" step="1"></label>
             <label>开仓均价<input v-model="positionInput.entry_price" required type="number" min="0" step="0.0001"></label>
             <div class="form-actions">
               <button class="primary" :disabled="saving || !selectedContract">保存持仓</button>
@@ -135,7 +191,9 @@
           <div v-if="state?.positions.length" class="table-wrap">
             <table>
               <thead><tr>
-                <th scope="col">合约 / 标的</th><th scope="col">方向 / 数量</th><th scope="col">开仓均价</th>
+                  <th scope="col">标的</th>
+                  <th scope="col">方向 / 数量</th>
+                  <th scope="col">开仓均价</th>
                 <th scope="col">买一 / 卖一</th><th scope="col">估值价</th><th scope="col">浮动盈亏</th>
                   <th scope="col" title="行情源提供的合约值，按其原始单位显示">希腊字母（合约值）</th>
                 <th scope="col">报价时间</th><th scope="col"><span class="sr-only">操作</span></th>
@@ -143,31 +201,48 @@
               <tbody>
                 <tr v-for="position in state.positions" :key="position.id">
                     <td>
-                        <b>{{ position.instrument }}</b>
-                        <small>{{ position.exchange }}
-                            <template v-if="position.underlying"> · {{ position.underlying }}
-                                <template v-if="position.underlying_quote?.last != null"> ·
-                                    {{ quoteNumber(position.underlying_quote.last) }}
+                        <b>{{ positionLabel(position) }}</b>
+                        <small v-if="position.month || position.underlying">{{ position.month }}
+                            <template v-if="position.underlying"> · {{ position.underlying }}</template>
+                            <template v-if="position.underlying_quote?.last != null">
+                                · 标的价 {{ quoteNumber(position.underlying_quote.last) }}
+                                <template
+                                        v-if="position.underlying_source && position.underlying_source !== position.quote_source">
+                                    · {{ position.underlying_source }}
+                                    <template v-if="position.underlying_source === 'OpenCTP'">
+                                        {{ displayDay(position.underlying_quote.trading_day) }}
+                                    </template>
                                 </template>
                             </template>
                         </small>
-                        <small v-if="position.option_type && position.strike != null">行权价
-                            {{ quoteNumber(position.strike) }}</small>
                     </td>
-                  <td>{{ position.side === 'long' ? '买入' : '卖出' }} · {{ position.quantity }} 手<small>乘数 {{ position.multiplier }}</small></td>
+                    <td>{{ position.side === 'long' ? '买入' : '卖出' }} · {{ position.quantity }}
+                        {{ position.product.endsWith('_spot') ? '股' : '手' }}<small>乘数 {{
+                                position.multiplier
+                            }}</small></td>
                   <td>{{ quoteNumber(position.entry_price) }}</td>
-                  <td>{{ quoteNumber(position.quote?.bid) }} / {{ quoteNumber(position.quote?.ask) }}<small>最新成交 {{ quoteNumber(position.quote?.last) }}</small></td>
-                  <td>{{ quoteNumber(position.mark) }}<small>{{ position.mark_source === 'mid' ? '买卖中间价' : position.mark_source === 'last' ? '最新成交价' : position.replay_supported ? '待估值' : '该市场行情未接入' }}</small></td>
+                    <td>{{ quoteNumber(position.quote?.bid) }} / {{
+                            quoteNumber(position.quote?.ask)
+                        }}<small>{{ position.quote_source === 'OpenCTP' ? '快照价' : '最新成交' }}
+                            {{ quoteNumber(position.quote?.last) }}</small></td>
+                    <td>{{
+                            quoteNumber(position.mark)
+                        }}<small>{{
+                                position.mark_source === 'mid' ? '买卖中间价' : position.mark_source === 'last' ? (position.quote_source === 'OpenCTP' ? '快照价' : '最新成交价') : position.replay_supported ? '待估值' : '该市场行情未接入'
+                            }}</small></td>
                   <td :class="pnlClass(position.pnl)"><b>{{ money(position.pnl) }}</b></td>
                     <td>
-                        <dl v-if="position.option_type && greekFields.some(field => position.quote?.[field.key] != null)"
-                            class="greeks">
-                            <div v-for="field in greekFields" :key="field.key">
-                                <dt>{{ field.label }}</dt>
-                                <dd>{{ quoteNumber(position.quote[field.key]) }}</dd>
-                            </div>
-                        </dl>
-                        <span v-else>—</span>
+                        <template
+                                v-if="position.option_type && greekFields.some(field => position.quote?.[field.key] != null)">
+                            <dl class="greeks">
+                                <div v-for="field in greekFields" :key="field.key">
+                                    <dt>{{ field.label }}</dt>
+                                    <dd>{{ quoteNumber(position.quote[field.key]) }}</dd>
+                                </div>
+                            </dl>
+                            <small v-if="position.quote_mode === 'live' || position.quote_source === 'OpenCTP'">新浪财经快照</small>
+                        </template>
+                        <span v-else>{{ position.option_type ? '暂无数据' : '—' }}</span>
                     </td>
                   <td>{{ quoteDate(position.quote) }}<small v-if="position.quote?.trading_day && position.quote.trading_day !== position.quote.action_day">交易日 {{ displayDay(position.quote.trading_day) }}</small><small v-if="position.quote_source">{{ position.quote_source }} {{ {replay: '回放', latest: '快照', live: '推送'}[position.quote_mode] }}</small></td>
                   <td><div class="row-actions">

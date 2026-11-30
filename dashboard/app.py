@@ -2,27 +2,26 @@ import asyncio
 import os
 from contextlib import asynccontextmanager
 from dataclasses import asdict
+from datetime import datetime
 from decimal import Decimal
-from pathlib import Path as FilePath
-from typing import Annotated, Literal
-
-from fastapi import FastAPI, HTTPException, Path, Query, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Path, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
+from hashlib import sha256
+from pathlib import Path as FilePath
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
+from typing import Annotated, Literal
 
-from dashboard.catalog import EXCHANGES, SILVER_REPLAY, ContractCatalog, fetch_public, picker_product
+from dashboard.catalog import CHINA, EXCHANGES, SILVER_REPLAY, ContractCatalog, fetch_public, picker_product
 from dashboard.database import connection
 from dashboard.market import CtpReplay
 from dashboard.market_routing import (
     ETF_SOURCE, FOUNDER_SOURCE, FUTURES_SOURCE, NANHUA_SOURCE, MarketRouter, PositionInstruments,
 )
-from dashboard.products import PRODUCTS
-from dashboard.snapshots import SinaSnapshots
+from dashboard.snapshots import OpenCTPSnapshots, SinaSnapshots
 from dashboard.valuation import PositionForValuation, value_account
-
 
 PositionID = Annotated[int, Path(gt=0, le=2**63 - 1)]
 Symbol = Annotated[str, Query(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9_+-]+$")]
@@ -56,11 +55,15 @@ def position_instruments(row):
     return PositionInstruments(row["exchange"], row["instrument"], row["underlying"])
 
 
-def create_app(database_path, market, static_path=None, catalog=None, *, etf_market=None, etf_live=None, quote_mode="replay"):
+def create_app(database_path, market, static_path=None, catalog=None, *, etf_market=None, etf_live=None,
+               openctp_snapshots=None, quote_mode="replay"):
     # 组装看板的 HTTP 和 WebSocket 入口。行情与合约目录可以替换，便于使用可控数据测试。
     if catalog is None:
         catalog = ContractCatalog(database_path)
-    market_router = MarketRouter(market, etf=etf_market, etf_live=etf_live, mode=quote_mode)
+    market_router = MarketRouter(
+        market, etf=etf_market, etf_live=etf_live, etf_sessions=catalog.etf_sessions,
+        openctp_snapshots=openctp_snapshots, mode=quote_mode,
+    )
 
     def update_subscriptions():
         # 从数据库重建当前订阅集合，供启动和持仓增删改后调用。
@@ -87,8 +90,11 @@ def create_app(database_path, market, static_path=None, catalog=None, *, etf_mar
             """)
         await run_in_threadpool(catalog.initialize)
         update_subscriptions()
-        with market_router.running():
-            yield
+        try:
+            with market_router.running():
+                yield
+        finally:
+            await run_in_threadpool(catalog.close)
 
     app = FastAPI(lifespan=lifespan)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])
@@ -120,11 +126,14 @@ def create_app(database_path, market, static_path=None, catalog=None, *, etf_mar
                 quote=quote,
                 underlying_quote=underlying_quote,
             ))
+            product = picker_product(position)
             rows.append({
                 **dict(position),
-                "product": picker_product(position),
+                "product": product,
+                "product_name": catalog.product_name(position["exchange"], product),
                 "replay_supported": quotes.source is not None,
-                "quote_source": quotes.source,
+                "quote_source": quotes.source if quote else None,
+                "underlying_source": quotes.underlying_source,
                 "quote_mode": quotes.mode or quote_mode,
                 "quote": asdict(quote) if quote else None,
                 "underlying_quote": asdict(underlying_quote) if underlying_quote else None,
@@ -163,23 +172,40 @@ def create_app(database_path, market, static_path=None, catalog=None, *, etf_mar
 
     @app.get("/api/contracts/exchanges")
     def exchanges():
-        # 返回录入表单支持的交易所代码和中文名称。
-        return [{"code": code, "name": name} for code, name in EXCHANGES.items()]
+        return [{"code": code, "name": name} for code, name in catalog.exchange_names().items()]
 
     @app.get("/api/contracts/products")
-    async def products(exchange: str):
-        # 根据交易所返回内置品种，ETF 期权按标的 ETF 代码列出。
+    def products(exchange: str):
         validate_exchange(exchange)
-        return {"items": [{"code": code, "name": name} for code, name in PRODUCTS[exchange].items()]}
+        return {"items": [{"code": code, "name": name} for code, name in catalog.product_names(exchange).items()]}
+
+    @app.post("/api/market-metadata/sync")
+    def sync_metadata():
+        return {"failed": catalog.sync_metadata(force=True)}
+
+    @app.post("/api/contracts/refresh")
+    def refresh_exchange(exchange: str):
+        validate_exchange(exchange)
+        _, failed = catalog.refresh(exchange, force=True)
+        return {"failed": failed}
 
     @app.get("/api/contracts")
-    def contracts(exchange: str, product: Symbol):
-        # 校验交易所和品种后读取 SQLite 合约目录，并返回该交易所的导入状态。
+    @app.post("/api/contracts")
+    def contracts(exchange: str, product: Symbol, request: Request, wait: bool = False):
         validate_exchange(exchange)
-        if product not in PRODUCTS[exchange]:
+        if product not in catalog.product_names(exchange):
             raise HTTPException(422, "无法识别此品种")
+        force = request.method == "POST"
+        pending, failed = (False, False)
+        if force or not product.endswith("_spot"):
+            pending, failed = catalog.refresh(exchange, force=force, wait=wait)
         items, unavailable = catalog.contracts(exchange, product)
-        return {"items": items, "unavailable": unavailable}
+        result = {"items": items, "unavailable": unavailable}
+        if pending:
+            result["refreshing"] = True
+        if failed and not unavailable:
+            result["refresh_failed"] = True
+        return result
 
     @app.put("/api/capital", status_code=204)
     async def set_capital(body: CapitalInput):
@@ -190,15 +216,21 @@ def create_app(database_path, market, static_path=None, catalog=None, *, etf_mar
                 (amount(body.capital),),
             )
 
-    def resolve_contract(body):
-        # 按交易所和原始代码查找本地合约。目录尚未导入时返回 503，已导入但查无合约时返回 422。
+    def resolve_contract(body, original=None):
         validate_exchange(body.exchange)
-        contract, unavailable = catalog.find(body.exchange, body.instrument.strip())
-        if contract:
+        instrument = body.instrument.strip()
+        contract, unavailable = catalog.find(body.exchange, instrument)
+        if original and contract and (contract.exchange, contract.instrument) == tuple(original):
+            return contract
+        if contract is None or not contract.product.endswith("_spot"):
+            catalog.refresh(body.exchange, wait=contract is None)
+            contract, unavailable = catalog.find(body.exchange, instrument)
+        if contract and contract.listed and (
+                not contract.expiry or contract.expiry >= datetime.now(CHINA).date().isoformat()):
             return contract
         if unavailable:
             raise HTTPException(503, "OpenCTP 合约目录暂不可用，请稍后重试")
-        raise HTTPException(422, "无法识别此合约")
+        raise HTTPException(422, "合约不存在或已停止交易")
 
     def position_values(body, contract):
         # 用目录中的标准代码和用户录入的方向、手数及均价生成持仓写入参数。
@@ -207,7 +239,7 @@ def create_app(database_path, market, static_path=None, catalog=None, *, etf_mar
     @app.post("/api/positions", status_code=201)
     async def add_position(body: PositionInput):
         # 新增一笔持仓，提交数据库后重算订阅并返回持仓 ID。
-        contract = resolve_contract(body)
+        contract = await run_in_threadpool(resolve_contract, body)
         with connection(database_path) as database:
             position_id = database.execute(
                 "INSERT INTO positions (exchange, instrument, side, quantity, entry_price) VALUES (?, ?, ?, ?, ?)",
@@ -219,7 +251,13 @@ def create_app(database_path, market, static_path=None, catalog=None, *, etf_mar
     @app.put("/api/positions/{position_id}", status_code=204)
     async def edit_position(position_id: PositionID, body: PositionInput):
         # 按 ID 替换持仓资料。合约变更后会重新计算合约和标的的订阅。
-        contract = resolve_contract(body)
+        with connection(database_path) as database:
+            original = database.execute(
+                "SELECT exchange, instrument FROM positions WHERE id = ?", (position_id,),
+            ).fetchone()
+        if not original:
+            raise HTTPException(404, "持仓已移除")
+        contract = await run_in_threadpool(resolve_contract, body, original)
         with connection(database_path) as database:
             updated = database.execute(
                 "UPDATE positions SET exchange = ?, instrument = ?, side = ?, quantity = ?, entry_price = ? WHERE id = ?",
@@ -255,9 +293,12 @@ def create_app(database_path, market, static_path=None, catalog=None, *, etf_mar
 
     if static_path is not None:
         @app.get("/", include_in_schema=False)
-        async def index():
-            # 返回 Vue 看板的 HTML 入口。静态资源由应用单独挂载。
-            return FileResponse(static_path / "index.html")
+        def index():
+            # 模板与脚本需要同时更新，避免浏览器用缓存的旧脚本渲染新页面。
+            version = sha256((static_path / "app.js").read_bytes()).hexdigest()[:16]
+            html = (static_path / "index.html").read_text(encoding="utf-8")
+            html = html.replace('src="/assets/app.js"', f'src="/assets/app.js?v={version}"')
+            return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
         app.mount("/assets", StaticFiles(directory=static_path, check_dir=False), name="assets")
 
@@ -287,8 +328,11 @@ app = create_app(
     database_path,
     futures_feed,
     FilePath(__file__).with_name("static"),
-    ContractCatalog(database_path, fetch_public),
+    ContractCatalog(
+        database_path, fetch_public, metadata_fetch=fetch_public, seed_replay=configured_mode == "replay",
+    ),
     etf_market=etf_feed,
     etf_live=etf_live,
+    openctp_snapshots=OpenCTPSnapshots() if configured_mode == "latest" else None,
     quote_mode=configured_mode,
 )
