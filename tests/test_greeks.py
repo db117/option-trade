@@ -128,12 +128,17 @@ class GreeksTest(unittest.TestCase):
         silver = PositionInstruments("SHFE", "ag2701C9700", "ag2701", "ag_o")
         live = PositionInstruments("SSE", OPTION, SPOT)
         missing = replace(live, instrument="10011429")
-        positions = [index, missing, silver, live, missing]
+        trading_future = PositionInstruments("SHFE", "cu2701", "", "cu")
+        closed_future = PositionInstruments("SHFE", "ag2701", "", "ag")
+        positions = [index, missing, silver, live, missing, trading_future, closed_future]
 
         close = Quote("20261130", "20261130", "14:55:00", 100, None, None, close=100)
         sina_option = replace(close, last=98, close=None)
         sina_index = replace(close, last=4000, close=None)
-        futures = Replay({index.instrument: sina_option, index.underlying: sina_index})
+        futures = Replay({
+            index.instrument: sina_option, index.underlying: sina_index,
+            trading_future.instrument: sina_option, closed_future.instrument: sina_option,
+        })
         option_tick = Quote("20261130", "20261130", "14:56:00", 0.04, 0.03, 0.05)
         spot_tick = replace(option_tick, last=None, bid=2.95, ask=2.97)
         etf_live = Replay({live.instrument: option_tick, live.underlying: spot_tick})
@@ -151,7 +156,7 @@ class GreeksTest(unittest.TestCase):
         router = MarketRouter(
             futures, etf=etf_sina, etf_live={NANHUA_SOURCE: etf_live}, mode="latest",
             openctp_snapshots=snapshots, local_greeks=True,
-            futures_sessions=lambda *_: [(time(9), time(14, 55))],
+            futures_sessions=lambda _, product: [(time(9), time(15) if product == "cu" else time(14, 55))],
         )
         router.replace_subscriptions(iter(positions))
         self.assertEqual(etf_sina.instruments, set())
@@ -159,14 +164,21 @@ class GreeksTest(unittest.TestCase):
             clock.now.return_value = now
             result = router.snapshot(iter(positions))
 
-        snapshots.get.assert_called_once_with(set(snapshot_quotes) | {(INDEX_QUOTE_MARKET, index.underlying)})
+        closed_at = now.replace(minute=55)
+        requested = {
+            key: None if key[0] == "SSE" else closed_at
+            for key in snapshot_quotes.keys() | {(INDEX_QUOTE_MARKET, index.underlying)}
+        }
+        snapshots.get.assert_called_once_with(requested)
         self.assertEqual([feed.source for feed in result.feeds], ["新浪财经 / OpenCTP", f"{NANHUA_SOURCE} / OpenCTP"])
         self.assertEqual(result.primary, result.feeds[0])
-        index_row, missing_row, silver_row, live_row, duplicate = result.positions
+        index_row, missing_row, silver_row, live_row, duplicate, trading_row, closed_row = result.positions
         self.assertEqual(duplicate, missing_row)
         self.assertEqual((index_row.source, index_row.quote, index_row.underlying_quote),
-                         ("新浪财经", sina_option, sina_index))
+                         ("OpenCTP", close, None))
         self.assertIsNone(index_row.greeks_inputs)
+        self.assertEqual((trading_row.source, trading_row.quote), ("新浪财经", sina_option))
+        self.assertEqual((closed_row.source, closed_row.quote.last), ("OpenCTP", 10000))
         self.assertEqual((missing_row.source, missing_row.underlying_source), ("OpenCTP", NANHUA_SOURCE))
         self.assertIsNone(missing_row.greeks_inputs)
         self.assertEqual((silver_row.source, silver_row.underlying_source), ("OpenCTP", "OpenCTP"))
@@ -274,15 +286,19 @@ class GreeksTest(unittest.TestCase):
         spot = Quote("20261130", "20261130", "14:41:21", None, 2.96, 2.98)
         market = Replay({OPTION: option, SPOT: spot})
         requests = []
+        price_requests = []
+        closing_prices = False
 
         def fetch_rate(start, end):
             requests.append((start, end))
             return {RATE_DAY: 0.012}
 
         def fetch_prices(endpoint, params):
+            price_requests.append(params["instruments"])
             return [
                 {"InstrumentID": code, "ExchangeID": "SSE", "TradingDay": "2026-11-30",
-                 "UpdateTime": "15:50:02", "LastPrice": last, "ClosePrice": close}
+                 "UpdateTime": "15:50:02" if closing_prices else "14:41:00",
+                 "LastPrice": last, "ClosePrice": close if closing_prices else 0}
                 for code, last, close in ((OPTION, 0.04, 0.0445), (SPOT, 2.96, 2.971))
                 if code in params["instruments"].split(",")
             ]
@@ -337,9 +353,18 @@ class GreeksTest(unittest.TestCase):
                 self.assertAlmostEqual(float(state["summary"]["gross_exposure"]), abs(expected.delta) * 2.97 * 10000)
 
                 market.quotes[SPOT] = replace(spot, received_at=datetime(2026, 11, 30, 14, 40, tzinfo=CHINA))
-                row, = client.get("/api/dashboard").json()["positions"]
+                deadline = monotonic() + 3
+                while True:
+                    row, = client.get("/api/dashboard").json()["positions"]
+                    if row["underlying_source"] == "OpenCTP" or monotonic() >= deadline:
+                        break
+                    sleep(0.01)
+                self.assertEqual(row["underlying_source"], "OpenCTP")
+                self.assertIsNone(row["underlying_quote"]["close"])
                 self.assertIsNone(row["quote"]["delta"])
+                self.assertEqual(price_requests, [SPOT])
 
+                closing_prices = True
                 clock.now.return_value = datetime(2026, 11, 30, 16, 0, tzinfo=CHINA)
                 deadline = monotonic() + 3
                 while True:
@@ -348,5 +373,6 @@ class GreeksTest(unittest.TestCase):
                         break
                     sleep(0.01)
                 self.assertEqual(row["quote_source"], "OpenCTP")
+                self.assertEqual(price_requests, [SPOT, f"{OPTION},{SPOT}"])
                 close = european_greeks(2.971, 2.95, 23 / 365, 0.012, 0.0445, "1")
                 self.assertAlmostEqual(row["quote"]["iv"], close.iv)

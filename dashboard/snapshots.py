@@ -8,11 +8,10 @@ from dataclasses import replace
 from datetime import datetime
 from threading import Condition, Lock, Thread
 from time import monotonic
+from typing_extensions import TypedDict
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
-
-from typing_extensions import TypedDict
 
 from dashboard.catalog import CatalogUnavailable, PublicFetcher, fetch_public
 from dashboard.market import Quote, valid_price
@@ -236,7 +235,7 @@ class OpenCTPSnapshots:
         self._fetch = fetch
         self._lock = Lock()
         self._quotes: dict[tuple[str, str], Quote] = {}
-        self._retry_at: dict[tuple[str, str], float] = {}
+        self._retry_at: dict[tuple[str, str], tuple[float, datetime | None]] = {}
         self._job: Future[None] | None = None
 
     def start(self) -> None:
@@ -246,18 +245,24 @@ class OpenCTPSnapshots:
     def close(self) -> None:
         self._worker.shutdown()
 
-    def get(self, instruments: Set[tuple[str, str]]) -> tuple[str, dict[tuple[str, str], Quote]]:
+    def get(self, instruments: Mapping[tuple[str, str], datetime | None]) -> tuple[str, dict[tuple[str, str], Quote]]:
         """立即返回已缓存的报价，并为需要更新的合约安排一批远程请求。"""
         with self._lock:
-            due = sorted(key for key in instruments if monotonic() >= self._retry_at.get(key, 0))
+            now = monotonic()
+            due = {}
+            for key, closed_since in instruments.items():
+                retry_at, last_close = self._retry_at.get(key, (0, None))
+                if now >= retry_at or (closed_since is not None and (last_close is None or closed_since > last_close)):
+                    due[key] = closed_since
             # 多个看板请求共用工作线程，合约按批拉取，避免重复访问接口。
             if due and (self._job is None or self._job.done()):
-                self._job = self._worker.submit(self._load, due[:40])
+                batch = {key: due[key] for key in sorted(due)[:40]}
+                self._job = self._worker.submit(self._load, batch)
             status = "connecting" if self._job and not self._job.done() else "no_quotes"
             quotes = {key: self._quotes[key] for key in instruments if key in self._quotes}
             return ("connected" if quotes else status), quotes
 
-    def _load(self, keys: Sequence[tuple[str, str]]) -> None:
+    def _load(self, keys: Mapping[tuple[str, str], datetime | None]) -> None:
         params = {"instruments": ",".join(sorted({code for _, code in keys}))}
         # 指数报价可能来自中证指数或证券交易所，按返回的商品类别识别，避免写死市场对应表。
         if all(exchange != INDEX_QUOTE_MARKET for exchange, _ in keys):
@@ -304,9 +309,10 @@ class OpenCTPSnapshots:
             if key not in quotes or at_least_as_recent(incoming, quotes[key]):
                 quotes[key] = incoming
         with self._lock:
-            for key in keys:
+            for key, closed_since in keys.items():
                 candidate, previous = quotes.get(key), self._quotes.get(key)
                 if candidate and (previous is None or at_least_as_recent(candidate, previous)):
                     self._quotes[key] = candidate
-                # 成功后复用报价五分钟，缺价时一分钟后再试。
-                self._retry_at[key] = monotonic() + (300 if candidate else 60)
+                # 收盘价晚于最后成交价发布时，按缺价间隔重试。
+                complete = candidate is not None and (closed_since is None or candidate.close is not None)
+                self._retry_at[key] = monotonic() + (300 if complete else 60), closed_since
