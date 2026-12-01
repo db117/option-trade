@@ -319,8 +319,15 @@ class _EtfMarket:
             if status not in {"connected", "subscription_error"}:
                 continue
             for code, quote in quotes.items():
-                if (code not in selected and exchanges.get(code) in open_exchanges
-                        and _has_price(quote) and _fresh_etf_quote(quote, now)):
+                if code in selected or exchanges.get(code) not in open_exchanges or not _has_price(quote):
+                    continue
+                received = quote.received_at
+                if received is not None:
+                    if quote.action_day != received.strftime("%Y%m%d"):
+                        continue
+                    # 期权盘口变化时前置可能沿用旧成交时刻，盘中按实际收到推送的时间配对。
+                    quote = replace(quote, time=received.strftime("%H:%M:%S"))
+                if _fresh_etf_quote(quote, now):
                     selected[code] = (source, quote)
         return selected
 
@@ -413,7 +420,6 @@ def _has_price(quote: Quote) -> bool:
 
 
 def _fresh_etf_quote(quote: Quote, now: datetime) -> bool:
-    # 用报价自身的日期和时刻检查新鲜度，避免重连时把缓存报价当作推送新价。
     if quote.action_day != now.strftime("%Y%m%d") or all(
         price is None for price in (quote.last, quote.bid, quote.ask)
     ):

@@ -3,13 +3,16 @@ import math
 import sys
 from collections.abc import Callable, Set
 from dataclasses import dataclass
+from datetime import datetime
 from importlib import import_module
 from tempfile import TemporaryDirectory
 from threading import Event, Lock, Thread
 from typing import Any
+from zoneinfo import ZoneInfo
 
 
 logger = logging.getLogger(__name__)
+_CHINA = ZoneInfo("Asia/Shanghai")
 
 
 @dataclass(frozen=True)
@@ -26,6 +29,7 @@ class Quote:
     vega: float | None = None
     close: float | None = None
     iv: float | None = None
+    received_at: datetime | None = None
 
 
 def valid_price(value: float) -> float | None:
@@ -131,6 +135,7 @@ class CtpReplay:
                             valid_price(tick.LastPrice),
                             valid_price(tick.BidPrice1) if tick.BidVolume1 > 0 else None,
                             valid_price(tick.AskPrice1) if tick.AskVolume1 > 0 else None,
+                            received_at=datetime.now(_CHINA),
                         )
                         with replay._lock:
                             if code in replay._desired:

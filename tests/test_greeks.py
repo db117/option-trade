@@ -1,14 +1,13 @@
 import unittest
 from dataclasses import replace
 from datetime import date, datetime, time
+from fastapi.testclient import TestClient
 from io import BytesIO
 from math import erf, sqrt
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 from unittest.mock import Mock, patch
-
-from fastapi.testclient import TestClient
 
 from dashboard.app import create_app
 from dashboard.catalog import CHINA, Contract, ContractCatalog
@@ -19,7 +18,6 @@ from dashboard.market_routing import NANHUA_SOURCE, MarketRouter, PositionInstru
 from dashboard.rates import ChinaBondRates, fetch_rates
 from dashboard.snapshots import INDEX_QUOTE_MARKET, OpenCTPSnapshots
 from test_dashboard import Replay
-
 
 DAY = date(2026, 11, 30)
 RATE_DAY = date(2026, 11, 27)
@@ -271,7 +269,8 @@ class GreeksTest(unittest.TestCase):
     def test_dashboard_uses_local_realtime_and_closing_greeks(self):
         sina = Replay()
         futures = Replay()
-        option = Quote("20261130", "20261130", "14:41:20", 0.04, 0.044, 0.046)
+        option = Quote("20261130", "20261130", "14:40:00", 0.04, 0.044, 0.046,
+                       received_at=datetime(2026, 11, 30, 14, 41, 20, tzinfo=CHINA))
         spot = Quote("20261130", "20261130", "14:41:21", None, 2.96, 2.98)
         market = Replay({OPTION: option, SPOT: spot})
         requests = []
@@ -315,6 +314,7 @@ class GreeksTest(unittest.TestCase):
                         break
                     sleep(0.01)
                 self.assertEqual(row["quote_source"], NANHUA_SOURCE)
+                self.assertEqual(row["quote"]["time"], "14:41:20")
                 self.assertEqual(row["greeks_rate_date"], "2026-11-27")
                 self.assertEqual(len(requests), 1)
                 self.assertEqual(requests[0][1], date(2026, 11, 29))
@@ -336,7 +336,7 @@ class GreeksTest(unittest.TestCase):
                     self.assertAlmostEqual(float(exposure["value"]), value)
                 self.assertAlmostEqual(float(state["summary"]["gross_exposure"]), abs(expected.delta) * 2.97 * 10000)
 
-                market.quotes[SPOT] = replace(spot, time="14:40:00")
+                market.quotes[SPOT] = replace(spot, received_at=datetime(2026, 11, 30, 14, 40, tzinfo=CHINA))
                 row, = client.get("/api/dashboard").json()["positions"]
                 self.assertIsNone(row["quote"]["delta"])
 
