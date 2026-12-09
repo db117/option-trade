@@ -1,0 +1,27 @@
+dashboard/dashboard_snapshot.py
+  s_fee083f8707cce::t_e9a846bbbd9444 56,241
+dashboard/valuation.py
+  s_fee083f8707cce::t_7eda99439556ed 66,183,195,233
+frontend/dashboard.css
+  s_fee083f8707cce::t_054d978ec1a527 45
+frontend/index.html
+  s_fee083f8707cce::t_d14d1e770deb64 35-41
+tests/test_dashboard.py
+  s_fee083f8707cce::t_ecb0315b01e27b 342,347-349,827,864
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "3bd27cf323d5997c259f23397fdbdc4f6d3c6d91",
+  "prompts": {},
+  "sessions": {
+    "s_fee083f8707cce": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25996-d2fd-7be0-a4ba-5f465c447237",
+        "model": "unknown"
+      },
+      "human_author": "zhangdabing <zhangdabing@autohome.com.cn>"
+    }
+  }
+}
