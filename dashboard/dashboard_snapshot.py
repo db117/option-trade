@@ -53,6 +53,7 @@ class DashboardMarket(TypedDict):
 
 
 class DashboardSummary(TypedDict):
+    market_value: str | None
     pnl: str | None
     return_rate: str | None
     count: int
@@ -237,6 +238,7 @@ class DashboardSnapshot:
                 ],
             },
             "summary": {
+                "market_value": amount(valuation.market_value),
                 "pnl": amount(valuation.pnl),
                 "return_rate": amount(valuation.return_rate),
                 "count": len(rows),

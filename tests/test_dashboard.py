@@ -339,10 +339,13 @@ class DashboardTest(unittest.TestCase):
                 self.assertEqual([row["mark_source"] for row in state["positions"]], [None, "mid"])
                 self.assertEqual([row["pnl"] for row in state["positions"]], [None, "15"])
                 self.assertEqual(state["summary"], {
-                    "pnl": None, "return_rate": None, "count": 2, "valued_count": 1,
+                    "market_value": None, "pnl": None, "return_rate": None, "count": 2, "valued_count": 1,
                     "estimated_equity": None, "gross_exposure": "247500", "gross_leverage": None,
                     "leverage_covered_count": 2,
                 })
+
+                quotes["ag2701C9700"] = replace(quotes["ag2701C9700"], bid=106)
+                self.assertEqual(client.get("/api/dashboard").json()["summary"]["market_value"], "-163395")
 
     def test_futures_option_groups_by_underlying_contract_month(self):
         # 验证商品期权按标的合约月份分组，即使期权在前一个月到期。
@@ -821,6 +824,7 @@ class DashboardTest(unittest.TestCase):
                         [(long_position.json()["id"], "150"), (short_position.json()["id"], "-90")],
                     )
                     self.assertEqual(payload["summary"]["pnl"], "60")
+                    self.assertEqual(payload["summary"]["market_value"], "-1575")
                 self.assertEqual(snapshot, pushed)
 
     def test_position_lifecycle_and_replay_valuation_survive_restart(self):
@@ -857,4 +861,5 @@ class DashboardTest(unittest.TestCase):
                 self.assertEqual(client.put("/api/capital", json={"capital": None}).status_code, 204)
                 cleared = client.get("/api/dashboard").json()
                 self.assertEqual(cleared["positions"], [])
+                self.assertEqual(cleared["summary"]["market_value"], "0")
                 self.assertIsNone(cleared["capital"])

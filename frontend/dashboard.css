@@ -42,7 +42,7 @@ main { padding-block: 36px 64px; }
 
 .overview {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
     gap: 16px;
 }
 .card, .panel { border: 1px solid var(--border); border-radius: 12px; background: #fff; }

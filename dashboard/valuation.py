@@ -63,6 +63,7 @@ class UnderlyingGreeks:
 @dataclass(frozen=True)
 class AccountValuation:
     positions: list[PositionValuation]
+    market_value: Decimal | None
     pnl: Decimal | None
     return_rate: Decimal | None
     valued_count: int
@@ -179,6 +180,7 @@ def value_account(
     """返回账户汇总、标的 Greeks 及与输入顺序一致的逐笔估值。"""
     valued_positions = []
     pnl_values = []
+    market_value = Decimal(0)
     exposures = []
     groups: dict[tuple[str, str], tuple[str, list[tuple[PositionForValuation, PositionValuation]]]] = {}
     unidentified_count = 0
@@ -190,6 +192,7 @@ def value_account(
         units = position.signed_units
         pnl = None
         if mark is not None:
+            market_value += units * mark
             pnl = units * (mark - position.entry_price)
             pnl_values.append(pnl)
         valued = PositionValuation(
@@ -227,6 +230,7 @@ def value_account(
 
     return AccountValuation(
         positions=valued_positions,
+        market_value=market_value if total is not None else None,
         pnl=total,
         return_rate=total / capital if capital and total is not None else None,
         valued_count=len(pnl_values),

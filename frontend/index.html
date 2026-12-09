@@ -32,6 +32,13 @@
             <strong>{{ money(state?.capital) }}</strong>
             <button class="text-button" :disabled="saving" @click="editCapital">设置本金</button>
           </section>
+          <section class="card" title="按当前估值价 × 数量 × 合约乘数计算，多仓为正，空仓为负。期货按合约名义价值计入。">
+            <span>持仓总市值</span>
+            <strong>{{ money(state?.summary.market_value) }}</strong>
+            <small v-if="state && state.summary.valued_count < state.summary.count">
+              已估值 {{ state.summary.valued_count }} / {{ state.summary.count }} 笔
+            </small>
+          </section>
           <section class="card">
             <span>持仓浮动盈亏</span>
             <strong :class="pnlClass(state?.summary.pnl)">{{ money(state?.summary.pnl) }}</strong>
