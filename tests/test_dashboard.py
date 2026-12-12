@@ -235,7 +235,7 @@ class DashboardTest(unittest.TestCase):
                 self.assertEqual(aggregates, {
                     "unidentified_count": 1,
                     "groups": [{
-                        "exchange": "SHFE", "code": "AG", "name": "白银", "position_count": 2,
+                        "exchange": "SHFE", "code": "AG", "name": "白银", "position_count": 2, "has_estimates": False,
                         "metrics": {
                             "delta": {"value": "1.75", "covered_count": 2},
                             "gamma": {"value": "-0.02", "covered_count": 2},
@@ -341,7 +341,7 @@ class DashboardTest(unittest.TestCase):
                 self.assertEqual(state["summary"], {
                     "market_value": None, "pnl": None, "return_rate": None, "count": 2, "valued_count": 1,
                     "estimated_equity": None, "gross_exposure": "247500", "gross_leverage": None,
-                    "leverage_covered_count": 2,
+                    "leverage_covered_count": 2, "has_estimates": False,
                 })
 
                 quotes["ag2701C9700"] = replace(quotes["ag2701C9700"], bid=106)

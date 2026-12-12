@@ -31,6 +31,7 @@ class PricingInputs:
     valued_at: datetime
     option_price: float
     underlying_price: float
+    quality: Literal["live", "snapshot", "estimated", "replay"] = "snapshot"
 
 
 @dataclass(frozen=True, slots=True)
@@ -245,4 +246,35 @@ def pricing_inputs(
     at = max(option_at, spot_at)
     if same_live_session:
         at = min(at, now)
-    return PricingInputs(at, option_price, spot)
+    return PricingInputs(at, option_price, spot, "live" if same_live_session else "replay")
+
+
+def etf_pricing_inputs(
+    option: Quote | None, spot: Quote | None, now: datetime, close_time: time, *,
+    option_live: bool, spot_live: bool, closed: bool,
+) -> PricingInputs | None:
+    """实时侧已通过选源时效检查。快照不设年龄上限，混合配对按实时侧定价。"""
+    if option is None or spot is None:
+        return None
+    if option_live and spot_live:
+        return pricing_inputs(option, spot, "live", now, same_live_session=True, closing_snapshot=False)
+    mixed = option_live or spot_live
+    if not mixed and (not option.trading_day or option.trading_day != spot.trading_day):
+        return None
+    if closed and not mixed and option.close is not None and spot.close is not None:
+        closing = pricing_inputs(option, spot, "latest", now, same_live_session=False,
+                                 closing_snapshot=True, close_time=close_time)
+        if closing:
+            return closing
+    option_price, underlying_price = _price(option), _price(spot)
+    if option_price is None or underlying_price is None:
+        return None
+    try:
+        if mixed:
+            at = _quote_datetime(option if option_live else spot)
+        else:
+            day = datetime.strptime(option.trading_day, "%Y%m%d").date()
+            at = datetime.combine(day, close_time, tzinfo=CHINA)
+    except ValueError:
+        return None
+    return PricingInputs(min(now, at), option_price, underlying_price, "estimated" if mixed else "snapshot")

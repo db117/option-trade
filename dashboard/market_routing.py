@@ -8,7 +8,8 @@ from typing import Protocol
 from zoneinfo import ZoneInfo
 
 from dashboard.catalog import SECURITIES_EXCHANGES
-from dashboard.greeks import FUTURES_MODEL, SPOT_MODEL, PricingInputs, PricingModel, pricing_inputs
+from dashboard.etf_market import EtfSelection, fresh_etf_quote, with_external_greeks
+from dashboard.greeks import FUTURES_MODEL, SPOT_MODEL, PricingInputs, PricingModel, etf_pricing_inputs, pricing_inputs
 from dashboard.market import Quote
 from dashboard.snapshots import INDEX_QUOTE_MARKET
 
@@ -20,7 +21,6 @@ _SNAPSHOT_SOURCE = "新浪财经"
 _OPENCTP = "OpenCTP"
 _CHINA = ZoneInfo("Asia/Shanghai")
 _DEFAULT_CASH_SESSIONS = ((time(9, 15), time(9, 25)), (time(9, 30), time(11, 30)), (time(13), time(15)))
-_ETF_MAX_QUOTE_AGE = timedelta(seconds=30)
 # 尚未同步到时段的商品期权，保守地按常规日盘和最长夜盘判断是否休市。
 _DEFAULT_FUTURES_SESSIONS = (
     (time(9), time(10, 15)), (time(10, 30), time(11, 30)), (time(13, 30), time(15)),
@@ -325,37 +325,12 @@ class _EtfMarket:
             if closed_since is not None:
                 closed_exchanges[exchange] = closed_since
             close_times[exchange] = _day_close(hours or _DEFAULT_CASH_SESSIONS)
-        live_quotes = self._live_quotes(positions, now, SECURITIES_EXCHANGES - closed_exchanges.keys())
-        return _EtfSnapshot(feed, quotes, positions, now, tuple(self.live), live_quotes, closed_exchanges,
+        selection = EtfSelection.choose(
+            positions, now, closed_exchanges, self.live, self.local_greeks,
+            _OPENCTP if self.use_openctp else feed.source,
+        )
+        return _EtfSnapshot(feed, quotes, positions, now, selection, closed_exchanges,
                             close_times, self.local_greeks, self.use_openctp)
-
-    def _live_quotes(
-        self, positions: Sequence[PositionInstruments], now: datetime, open_exchanges: Set[str],
-    ) -> dict[str, tuple[str, Quote]]:
-        if not self.live or not open_exchanges:
-            return {}
-        exchanges = {
-            code: position.exchange for position in positions
-            for code in (position.instrument, position.underlying) if code
-        }
-        selected = {}
-        # 逐个合约选择第一路合格报价，主线缺价时只让该合约切到备用线。
-        for source, adapter in self.live.items():
-            status, quotes = adapter.snapshot()
-            if status not in {"connected", "subscription_error"}:
-                continue
-            for code, quote in quotes.items():
-                if code in selected or exchanges.get(code) not in open_exchanges or not _has_price(quote):
-                    continue
-                received = quote.received_at
-                if received is not None:
-                    if quote.action_day != received.strftime("%Y%m%d"):
-                        continue
-                    # 期权盘口变化时前置可能沿用旧成交时刻，盘中按实际收到推送的时间配对。
-                    quote = replace(quote, time=received.strftime("%H:%M:%S"))
-                if _fresh_etf_quote(quote, now):
-                    selected[code] = (source, quote)
-        return selected
 
 
 @dataclass(frozen=True)
@@ -364,68 +339,45 @@ class _EtfSnapshot:
     quotes: Mapping[str, Quote]
     positions: Sequence[PositionInstruments]
     now: datetime
-    live_sources: tuple[str, ...]
-    live_quotes: Mapping[str, tuple[str, Quote]]
+    selection: EtfSelection
     closed_exchanges: Mapping[str, datetime]
     close_times: Mapping[str, time]
     local_greeks: bool
     use_openctp: bool
 
-    def _live_underlying(self, position: PositionInstruments) -> tuple[str, Quote] | None:
-        spot = self.live_quotes.get(position.underlying)
-        # 本地定价可以用有效盘口，沿用外部 Greeks 时标的实时价需要有最近价。
-        return spot if spot is not None and (self.local_greeks or spot[1].last is not None) else None
-
     def openctp_keys(self) -> dict[_QuoteKey, datetime | None]:
-        needed: dict[_QuoteKey, datetime | None] = {}
-        if self.use_openctp:
-            for position in self.positions:
-                closed_since = self.closed_exchanges.get(position.exchange)
-                if position.instrument not in self.live_quotes:
-                    needed[position.exchange, position.instrument] = closed_since
-                if position.underlying and self._live_underlying(position) is None:
-                    needed[position.exchange, position.underlying] = closed_since
-        return needed
+        return self.selection.missing if self.use_openctp else {}
 
     def resolve(
         self, openctp: Mapping[_QuoteKey, Quote], snapshot_status: str,
     ) -> tuple[FeedStatus, dict[PositionInstruments, PositionQuotes]]:
-        routed = {position: self._resolve_position(position, openctp) for position in self.positions}
-        sources = {row.source for row in routed.values() if row.quote is not None}
+        selected = self.selection.resolve(openctp if self.use_openctp else None, self.quotes)
+        routed = {position: self._resolve_position(position, selected) for position in dict.fromkeys(self.positions)}
+        sources = self.selection.sources(selected)
         feed = self.feed
-        if sources.intersection(self.live_sources):
-            fallback = _OPENCTP if self.use_openctp else _SNAPSHOT_SOURCE
-            selected = " / ".join(source for source in (*self.live_sources, fallback) if source in sources)
-            feed = replace(feed, source=selected, mode="live", status="connected")
+        if any(source in self.selection.live_sources for source in sources):
+            feed = replace(feed, source=" / ".join(sources), mode="live", status="connected")
         elif self.use_openctp:
-            feed = replace(feed, source=_OPENCTP, status=snapshot_status)
+            feed = replace(feed, source=_OPENCTP, status="connected" if sources else
+                           ("no_quotes" if snapshot_status == "connected" else snapshot_status))
         return feed, routed
 
-    def _resolve_position(self, position: PositionInstruments, openctp: Mapping[_QuoteKey, Quote]) -> PositionQuotes:
+    def _resolve_position(
+        self, position: PositionInstruments, selected: Mapping[_QuoteKey, tuple[str, Quote | None]],
+    ) -> PositionQuotes:
         local = self.local_greeks and bool(position.underlying)
-        quote = self.quotes.get(position.instrument)
-        underlying = self.quotes.get(position.underlying)
-        greeks = None if local else quote
-        source, mode = self.feed.source, self.feed.mode
-        underlying_source = None
-        if self.use_openctp:
-            source = _OPENCTP
-            quote = openctp.get((position.exchange, position.instrument))
-            underlying = openctp.get((position.exchange, position.underlying))
-            underlying_source = _OPENCTP if underlying is not None else None
-            # 离线快照的采集时间可能晚于收盘，Greeks 按报价所属交易日匹配。
-            if quote is not None and greeks is not None and quote.trading_day == greeks.trading_day:
-                quote = _with_external_greeks(quote, greeks)
-        live = self.live_quotes.get(position.instrument)
-        if live is not None:
-            source, quote = live
-            mode = "live"
-            # Greeks 无独立时间戳，用同批新浪报价判断快照是否近期更新。
-            if greeks is not None and _fresh_etf_quote(greeks, self.now):
-                quote = _with_external_greeks(quote, greeks)
-        spot = self._live_underlying(position)
-        if spot is not None:
-            underlying_source, underlying = spot
+        source, quote = selected[position.exchange, position.instrument]
+        underlying_source, underlying = selected.get((position.exchange, position.underlying), (None, None))
+        if underlying is None:
+            underlying_source = None
+        live = source in self.selection.live_sources
+        mode = "live" if live else self.feed.mode
+        greeks = None if local else self.quotes.get(position.instrument)
+        if quote is not None and greeks is not None:
+            if (live and fresh_etf_quote(greeks, self.now)) or (
+                source == _OPENCTP and quote.trading_day == greeks.trading_day
+            ):
+                quote = with_external_greeks(quote, greeks)
 
         if not local:
             return PositionQuotes(source, quote, underlying, mode, underlying_source)
@@ -433,30 +385,12 @@ class _EtfSnapshot:
         if quote is not None:
             quote = replace(quote, delta=None, gamma=None, theta=None, vega=None, iv=None)
         close_time = self.close_times[position.exchange]
-        inputs = pricing_inputs(
-            quote, underlying, mode, self.now,
-            same_live_session=mode == "live" and underlying_source in self.live_sources,
-            closing_snapshot=(source == underlying_source == _OPENCTP and position.exchange in self.closed_exchanges),
-            close_time=close_time,
-        )
+        if self.feed.mode == "replay":
+            inputs = pricing_inputs(quote, underlying, mode, self.now, same_live_session=False, closing_snapshot=False)
+        else:
+            inputs = etf_pricing_inputs(
+                quote, underlying, self.now, close_time, option_live=live,
+                spot_live=underlying_source in self.selection.live_sources,
+                closed=position.exchange in self.closed_exchanges,
+            )
         return PositionQuotes(source, quote, underlying, mode, underlying_source, inputs, SPOT_MODEL, close_time)
-
-
-def _has_price(quote: Quote) -> bool:
-    return quote.last is not None or (quote.bid is not None and quote.ask is not None and quote.bid <= quote.ask)
-
-
-def _fresh_etf_quote(quote: Quote, now: datetime) -> bool:
-    if quote.action_day != now.strftime("%Y%m%d") or all(
-        price is None for price in (quote.last, quote.bid, quote.ask)
-    ):
-        return False
-    try:
-        stamp = datetime.combine(now.date(), time.fromisoformat(quote.time), tzinfo=_CHINA)
-    except ValueError:
-        return False
-    return -timedelta(seconds=1) <= now - stamp <= _ETF_MAX_QUOTE_AGE
-
-
-def _with_external_greeks(quote: Quote, greeks: Quote) -> Quote:
-    return replace(quote, delta=greeks.delta, gamma=greeks.gamma, theta=greeks.theta, vega=greeks.vega)

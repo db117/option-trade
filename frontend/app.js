@@ -236,6 +236,7 @@ createApp({
     const error = ref("");
     const capitalEditing = ref(false);
     const capitalInput = ref("");
+    const rateInput = ref("");
       const positionForm = usePositionForm(request);
       const metadataSyncing = ref(false);
       const metadataMessage = ref("");
@@ -307,13 +308,17 @@ createApp({
     function editCapital() {
       error.value = "";
       capitalInput.value = state.value?.capital ?? "";
+      rateInput.value = state.value.annual_rate_percent;
       capitalEditing.value = true;
     }
 
     // 保存手录本金。输入为空时提交 null 清除本金。
     function saveCapital() {
       return mutate(async () => {
-        await request("/api/capital", "PUT", { capital: capitalInput.value === "" ? null : capitalInput.value });
+        await request("/api/capital", "PUT", {
+          capital: capitalInput.value === "" ? null : capitalInput.value,
+          annual_rate_percent: rateInput.value,
+        });
         capitalEditing.value = false;
       });
     }
@@ -367,7 +372,7 @@ createApp({
     // 将行情的八位日期格式化为年月日，其他格式交由模板原样展示。
     const displayDay = (day) => /^\d{8}$/.test(day) ? `${day.slice(0, 4)}-${day.slice(4, 6)}-${day.slice(6)}` : day;
     return {
-        state, connected, error, capitalEditing, capitalInput, positionForm, saving, connectionLabel,
+        state, connected, error, capitalEditing, capitalInput, rateInput, positionForm, saving, connectionLabel,
         editCapital, saveCapital, editPosition, savePosition, removePosition, displayDay, positionLabel,
         metadataSyncing, metadataMessage, syncMetadata,
       // 按人民币格式显示金额，缺失时显示占位符。

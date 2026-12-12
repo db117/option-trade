@@ -2,7 +2,6 @@ import unittest
 from dataclasses import replace
 from datetime import date, datetime, time
 from fastapi.testclient import TestClient
-from io import BytesIO
 from math import erf, sqrt
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -15,12 +14,10 @@ from dashboard.database import connection
 from dashboard.greeks import PricingInputs, american_futures_greeks, european_greeks, pricing_inputs
 from dashboard.market import Quote
 from dashboard.market_routing import NANHUA_SOURCE, MarketRouter, PositionInstruments
-from dashboard.rates import ChinaBondRates, fetch_rates
 from dashboard.snapshots import INDEX_QUOTE_MARKET, OpenCTPSnapshots
 from test_dashboard import Replay
 
 DAY = date(2026, 11, 30)
-RATE_DAY = date(2026, 11, 27)
 OPTION = "10011428"
 SPOT = "510050"
 CONTRACT = {
@@ -79,7 +76,7 @@ class GreeksTest(unittest.TestCase):
             database = Path(directory) / "account.sqlite3"
             app = create_app(database, futures, quote_mode="latest",
                              openctp_snapshots=OpenCTPSnapshots(fetch_prices),
-                             rates=ChinaBondRates(database, lambda *_: {RATE_DAY: 0.012}))
+                             local_greeks=True)
             with TestClient(app) as client:
                 self.assertEqual(client.post("/api/positions", json={
                     "exchange": "SHFE", "instrument": option, "side": "long", "quantity": 1, "entry_price": "1100",
@@ -88,7 +85,7 @@ class GreeksTest(unittest.TestCase):
                 while True:
                     state = client.get("/api/dashboard").json()
                     row, = state["positions"]
-                    if row["greeks_rate_date"] or monotonic() >= deadline:
+                    if row["greeks_quality"] or monotonic() >= deadline:
                         break
                     sleep(0.01)
                 self.assertEqual(row["quote_source"], "OpenCTP")
@@ -180,10 +177,10 @@ class GreeksTest(unittest.TestCase):
         self.assertEqual((trading_row.source, trading_row.quote), ("新浪财经", sina_option))
         self.assertEqual((closed_row.source, closed_row.quote.last), ("OpenCTP", 10000))
         self.assertEqual((missing_row.source, missing_row.underlying_source), ("OpenCTP", NANHUA_SOURCE))
-        self.assertIsNone(missing_row.greeks_inputs)
+        self.assertEqual(missing_row.greeks_inputs, PricingInputs(now, 0.03, 2.96, "estimated"))
         self.assertEqual((silver_row.source, silver_row.underlying_source), ("OpenCTP", "OpenCTP"))
         self.assertEqual(silver_row.greeks_inputs, PricingInputs(now.replace(minute=55), 100, 10000))
-        self.assertEqual(live_row.greeks_inputs, PricingInputs(now, 0.04, 2.96))
+        self.assertEqual(live_row.greeks_inputs, PricingInputs(now, 0.04, 2.96, "live"))
 
     def test_old_index_series_resolves_to_the_index_from_the_catalog(self):
         calls = []
@@ -205,7 +202,7 @@ class GreeksTest(unittest.TestCase):
             finally:
                 catalog.close()
             market = Replay({})
-            app = create_app(database, market, catalog=catalog, rates=ChinaBondRates(database, lambda *_: {}),
+            app = create_app(database, market, catalog=catalog, local_greeks=True,
                              quote_mode="latest")
             reference = self.enterContext(patch("dashboard.catalog.datetime", wraps=datetime))
             reference.now.return_value = datetime(2026, 11, 30, 10, tzinfo=CHINA)
@@ -264,19 +261,59 @@ class GreeksTest(unittest.TestCase):
         spot = Quote("20261127", "20261127", "10:10:02", 6.595, None, None)
         settings = {"same_live_session": False, "closing_snapshot": False}
         prices = pricing_inputs(option, spot, "replay", now, **settings)
-        self.assertEqual(prices, PricingInputs(datetime(2026, 11, 27, 10, 10, 2, tzinfo=CHINA), 0.455, 6.595))
+        self.assertEqual(prices, PricingInputs(datetime(2026, 11, 27, 10, 10, 2, tzinfo=CHINA), 0.455, 6.595, "replay"))
         for invalid in (replace(option, time="00:00:00"), replace(option, time="10:09:00")):
             self.assertIsNone(pricing_inputs(invalid, spot, "replay", now, **settings))
 
-    def test_rate_reader_uses_the_exact_curve_and_tenor(self):
-        html = """
-        <table><tr><td>曲线名称</td><td>日期</td><td>6月</td><td>3<!-- 月 -->月</td></tr>
-        <tr><td>中债国债收益率曲线</td><td>2026-11-27</td><td>1.2080</td><td>1.2000</td></tr>
-        <tr><td>中债商业银行普通债收益率曲线(AAA)</td><td>2026-11-27</td><td>1.45</td></tr>
-        <tr><td>中债国债收益率曲线</td><td>2026-11-30</td><td>1.35</td></tr></table>
-        """
-        with patch("dashboard.rates.urlopen", return_value=BytesIO(html.encode())):
-            self.assertEqual(fetch_rates(RATE_DAY, RATE_DAY), {RATE_DAY: 0.012})
+    def test_etf_uses_unlimited_snapshot_age_only_for_the_missing_side(self):
+        now = datetime(2026, 11, 30, 10, 0, 2, tzinfo=CHINA)
+        position = PositionInstruments("SSE", OPTION, SPOT)
+        old = Quote("20261001", "20261001", "", 0.045, None, None)
+        tick = Quote("20261130", "20261130", "10:00:00", 2.97, None, None)
+        feed = Replay({SPOT: tick})
+        snapshots = Mock()
+        snapshots.get.return_value = "connected", {("SSE", OPTION): old}
+        router = MarketRouter(Replay(), etf=Replay(), etf_live={NANHUA_SOURCE: feed},
+                              mode="latest", local_greeks=True, openctp_snapshots=snapshots)
+        with patch("dashboard.market_routing.datetime", wraps=datetime) as clock:
+            clock.now.return_value = now
+            router.replace_subscriptions([position, position])
+            result = router.snapshot([position, position])
+            snapshots.get.assert_called_once_with({("SSE", OPTION): None})
+            self.assertEqual(result.feeds[1].source, f"{NANHUA_SOURCE} / OpenCTP")
+            expected = PricingInputs(now.replace(second=0), 0.045, 2.97, "estimated")
+            self.assertEqual([row.greeks_inputs for row in result.positions], [expected, expected])
+            feed.quotes = {OPTION: replace(tick, last=0.045)}
+            snapshots.get.return_value = "connected", {("SSE", SPOT): replace(old, last=2.97)}
+            self.assertEqual(router.snapshot([position]).positions[0].greeks_inputs, expected)
+            feed.quotes.clear()
+            prices = {("SSE", OPTION): old, ("SSE", SPOT): tick}
+            snapshots.get.return_value = "connected", prices
+            self.assertIsNone(router.snapshot([position]).positions[0].greeks_inputs)
+            prices["SSE", SPOT] = replace(old, last=2.97)
+            self.assertEqual(router.snapshot([position]).positions[0].greeks_inputs.quality, "snapshot")
+
+    def test_manual_rate_survives_migration_restart_and_capital_updates(self):
+        with TemporaryDirectory() as directory:
+            database = Path(directory) / "account.sqlite3"
+            with connection(database) as db:
+                db.execute("CREATE TABLE account(id INTEGER PRIMARY KEY, capital TEXT)")
+                db.execute("INSERT INTO account VALUES (1, '5000')")
+            app = create_app(database, Replay())
+            with TestClient(app) as client:
+                state = client.get("/api/dashboard").json()
+                self.assertEqual((state["capital"], state["annual_rate_percent"]), ("5000", "1.5"))
+                for rate in ("NaN", "101", "0.00001"):
+                    self.assertEqual(client.put("/api/capital", json={
+                        "capital": None, "annual_rate_percent": rate,
+                    }).status_code, 422)
+                self.assertEqual(client.put("/api/capital", json={
+                    "capital": None, "annual_rate_percent": 0,
+                }).status_code, 204)
+                client.put("/api/capital", json={"capital": "10000"})
+            with TestClient(app) as client:
+                state = client.get("/api/dashboard").json()
+                self.assertEqual((state["capital"], state["annual_rate_percent"]), ("10000", "0"))
 
     def test_dashboard_uses_local_realtime_and_closing_greeks(self):
         sina = Replay()
@@ -285,13 +322,8 @@ class GreeksTest(unittest.TestCase):
                        received_at=datetime(2026, 11, 30, 14, 41, 20, tzinfo=CHINA))
         spot = Quote("20261130", "20261130", "14:41:21", None, 2.96, 2.98)
         market = Replay({OPTION: option, SPOT: spot})
-        requests = []
         price_requests = []
         closing_prices = False
-
-        def fetch_rate(start, end):
-            requests.append((start, end))
-            return {RATE_DAY: 0.012}
 
         def fetch_prices(endpoint, params):
             price_requests.append(params["instruments"])
@@ -312,9 +344,12 @@ class GreeksTest(unittest.TestCase):
             app = create_app(
                 database, futures, catalog=ContractCatalog(database, lambda *_: [CONTRACT]),
                 etf_market=sina, etf_live={NANHUA_SOURCE: market}, quote_mode="latest",
-                openctp_snapshots=OpenCTPSnapshots(fetch_prices), rates=ChinaBondRates(database, fetch_rate),
+                openctp_snapshots=OpenCTPSnapshots(fetch_prices), local_greeks=True,
             )
             with TestClient(app) as client:
+                self.assertEqual(client.put("/api/capital", json={
+                    "capital": "100000", "annual_rate_percent": "1.2",
+                }).status_code, 204)
                 result = client.post("/api/positions", json={
                     "exchange": "SSE", "instrument": OPTION, "side": "short", "quantity": 1, "entry_price": "0.4",
                 })
@@ -326,14 +361,12 @@ class GreeksTest(unittest.TestCase):
                 while True:
                     state = client.get("/api/dashboard").json()
                     row, = state["positions"]
-                    if row["greeks_rate_date"] or monotonic() >= deadline:
+                    if row["greeks_quality"] or monotonic() >= deadline:
                         break
                     sleep(0.01)
                 self.assertEqual(row["quote_source"], NANHUA_SOURCE)
                 self.assertEqual(row["quote"]["time"], "14:41:20")
-                self.assertEqual(row["greeks_rate_date"], "2026-11-27")
-                self.assertEqual(len(requests), 1)
-                self.assertEqual(requests[0][1], date(2026, 11, 29))
+                self.assertEqual(row["greeks_quality"], "live")
                 years = (datetime(2026, 12, 23, 15, tzinfo=CHINA) - datetime(2026, 11, 30, 14, 41, 21, tzinfo=CHINA)).total_seconds() / (365 * 86400)
                 expected = european_greeks(2.97, 2.95, years, 0.012, 0.045, "1")
                 self.assertAlmostEqual(row["quote"]["iv"], expected.iv)
@@ -352,6 +385,10 @@ class GreeksTest(unittest.TestCase):
                     self.assertAlmostEqual(float(exposure["value"]), value)
                 self.assertAlmostEqual(float(state["summary"]["gross_exposure"]), abs(expected.delta) * 2.97 * 10000)
 
+                client.put("/api/capital", json={"capital": "100000", "annual_rate_percent": 0})
+                updated = client.get("/api/dashboard").json()["positions"][0]
+                self.assertAlmostEqual(updated["quote"]["iv"], european_greeks(2.97, 2.95, years, 0, 0.045, "1").iv)
+                client.put("/api/capital", json={"capital": "100000", "annual_rate_percent": "1.2"})
                 market.quotes[SPOT] = replace(spot, received_at=datetime(2026, 11, 30, 14, 40, tzinfo=CHINA))
                 deadline = monotonic() + 3
                 while True:
@@ -361,7 +398,13 @@ class GreeksTest(unittest.TestCase):
                     sleep(0.01)
                 self.assertEqual(row["underlying_source"], "OpenCTP")
                 self.assertIsNone(row["underlying_quote"]["close"])
-                self.assertIsNone(row["quote"]["delta"])
+                self.assertEqual(row["greeks_quality"], "estimated")
+                self.assertIsNotNone(row["quote"]["delta"])
+                state = client.get("/api/dashboard").json()
+                self.assertTrue(state["summary"]["has_estimates"])
+                self.assertIsNotNone(state["summary"]["gross_leverage"])
+                self.assertTrue(state["underlying_greeks"]["groups"][0]["has_estimates"])
+                self.assertEqual(state["market"]["feeds"][1]["source"], f"{NANHUA_SOURCE} / OpenCTP")
                 self.assertEqual(price_requests, [SPOT])
 
                 closing_prices = True
@@ -369,7 +412,7 @@ class GreeksTest(unittest.TestCase):
                 deadline = monotonic() + 3
                 while True:
                     row, = client.get("/api/dashboard").json()["positions"]
-                    if row["greeks_rate_date"] or monotonic() >= deadline:
+                    if (row["quote"] and row["quote"]["close"]) or monotonic() >= deadline:
                         break
                     sleep(0.01)
                 self.assertEqual(row["quote_source"], "OpenCTP")

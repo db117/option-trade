@@ -25,7 +25,6 @@ from dashboard.market_routing import (
     ETF_SOURCE, FOUNDER_SOURCE, FUTURES_SOURCE, NANHUA_SOURCE, MarketAdapter, MarketRouter, SnapshotAdapter,
 )
 from dashboard.position_subscriptions import PositionSubscriptions
-from dashboard.rates import ChinaBondRates
 from dashboard.snapshots import OpenCTPSnapshots, SinaSnapshots
 
 PositionID = Annotated[int, Path(gt=0, le=2**63 - 1)]
@@ -34,6 +33,7 @@ Symbol = Annotated[str, Query(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9
 
 class CapitalInput(BaseModel):
     capital: Decimal | None = Field(gt=0, max_digits=16, decimal_places=2)
+    annual_rate_percent: Decimal | None = Field(default=None, ge=-100, le=100, decimal_places=4)
 
 
 class PositionInput(BaseModel):
@@ -81,21 +81,20 @@ def create_app(
     etf_market: MarketAdapter | None = None,
     etf_live: Mapping[str, MarketAdapter] | None = None,
     openctp_snapshots: SnapshotAdapter | None = None,
-    rates: ChinaBondRates | None = None,
+    local_greeks: bool = False,
     quote_mode: str = "replay",
 ) -> FastAPI:
     # 组装看板的 HTTP 和 WebSocket 入口。行情与合约目录可以替换，便于使用可控数据测试。
     contract_catalog = catalog if catalog is not None else ContractCatalog(database_path)
     market_router = MarketRouter(
         market, etf=etf_market, etf_live=etf_live, etf_sessions=contract_catalog.etf_sessions,
-        openctp_snapshots=openctp_snapshots, mode=quote_mode, local_greeks=rates is not None,
+        openctp_snapshots=openctp_snapshots, mode=quote_mode, local_greeks=local_greeks,
         futures_sessions=contract_catalog.trading_sessions,
     )
 
     subscriptions = PositionSubscriptions(database_path, market_router)
     snapshot = DashboardSnapshot(
         database_path, contract_catalog, market_router, quote_mode=quote_mode,
-        get_rate=rates.get if rates is not None else None,
     )
 
     @asynccontextmanager
@@ -112,28 +111,24 @@ def create_app(
                     side TEXT NOT NULL, quantity INTEGER NOT NULL, entry_price TEXT NOT NULL
                 );
             """)
+            if "annual_rate_percent" not in {row["name"] for row in database.execute("PRAGMA table_info(account)")}:
+                database.execute("ALTER TABLE account ADD COLUMN annual_rate_percent TEXT")
             has_replay_position = database.execute(
                 "SELECT 1 FROM positions WHERE exchange = ? AND instrument = ? LIMIT 1",
                 (SILVER_REPLAY.exchange, SILVER_REPLAY.instrument),
             ).fetchone() is not None
         await run_in_threadpool(
             contract_catalog.initialize, has_replay_position=has_replay_position,
-            repair_legacy_index_underlyings=rates is not None,
+            repair_legacy_index_underlyings=local_greeks,
             on_contracts_changed=subscriptions.synchronize,
         )
         subscriptions.synchronize()
-        if rates is not None:
-            await run_in_threadpool(rates.start)
-        try:
-            with ExitStack() as market_shutdown:
-                try:
-                    market_shutdown.enter_context(market_router.running())
-                    yield
-                finally:
-                    await run_in_threadpool(contract_catalog.close)
-        finally:
-            if rates is not None:
-                await run_in_threadpool(rates.close)
+        with ExitStack() as market_shutdown:
+            try:
+                market_shutdown.enter_context(market_router.running())
+                yield
+            finally:
+                await run_in_threadpool(contract_catalog.close)
 
     app = FastAPI(lifespan=lifespan)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])
@@ -183,8 +178,10 @@ def create_app(
         # 写入单账户的手录本金。传入空值时清除本金。
         with connection(database_path) as database:
             database.execute(
-                "INSERT INTO account VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET capital = excluded.capital",
-                (amount(body.capital),),
+                """INSERT INTO account (id, capital, annual_rate_percent) VALUES (1, ?, ?)
+                   ON CONFLICT(id) DO UPDATE SET capital = excluded.capital,
+                   annual_rate_percent = COALESCE(excluded.annual_rate_percent, account.annual_rate_percent)""",
+                (amount(body.capital), amount(body.annual_rate_percent)),
             )
 
     def position_values(body: PositionInput, contract: Contract) -> tuple[str, str, str, int, str | None]:
@@ -296,6 +293,6 @@ app = create_app(
     etf_market=etf_feed,
     etf_live=etf_live,
     openctp_snapshots=OpenCTPSnapshots() if configured_mode == "latest" else None,
-    rates=ChinaBondRates(database_path),
+    local_greeks=True,
     quote_mode=configured_mode,
 )

@@ -1,5 +1,3 @@
-from collections.abc import Callable
-from datetime import date
 from decimal import Decimal
 from pathlib import Path
 from typing import Literal, NotRequired
@@ -12,7 +10,6 @@ from dashboard.greeks import PricingModel
 from dashboard.market import Quote
 from dashboard.market_routing import MarketRouter
 from dashboard.position_subscriptions import position_instruments
-from dashboard.rates import TreasuryRate
 from dashboard.valuation import PositionForValuation, UnderlyingMetric, value_account
 
 
@@ -35,7 +32,7 @@ class DashboardPosition(TypedDict):
     replay_supported: bool
     quote_source: str | None
     underlying_source: str | None
-    greeks_rate_date: str | None
+    greeks_quality: str | None
     greeks_model: PricingModel | None
     quote_mode: str
     quote: dict[str, str | float | None] | None
@@ -62,6 +59,7 @@ class DashboardSummary(TypedDict):
     gross_exposure: str | None
     gross_leverage: str | None
     leverage_covered_count: int
+    has_estimates: bool
 
 
 class DashboardGreekExposure(TypedDict):
@@ -74,6 +72,7 @@ class DashboardGreeksGroup(TypedDict):
     code: str
     name: str
     position_count: int
+    has_estimates: bool
     metrics: dict[UnderlyingMetric, DashboardGreekExposure]
 
 
@@ -85,6 +84,7 @@ class DashboardUnderlyingGreeks(TypedDict):
 class DashboardResponse(TypedDict):
     contract: dict[str, str | int | float | bool | None]
     capital: str | None
+    annual_rate_percent: str
     market: DashboardMarket
     summary: DashboardSummary
     underlying_greeks: DashboardUnderlyingGreeks
@@ -118,17 +118,16 @@ def _quote_fields(quote: Quote | None) -> dict[str, str | float | None] | None:
 class DashboardSnapshot:
     def __init__(
         self, database_path: Path, contract_catalog: ContractCatalog, market_router: MarketRouter, *,
-        quote_mode: str, get_rate: Callable[[date], TreasuryRate | None] | None = None,
+        quote_mode: str,
     ) -> None:
         self._database_path = database_path
         self._contract_catalog = contract_catalog
         self._market_router = market_router
         self._quote_mode = quote_mode
-        self._get_rate = get_rate
 
     def build(self) -> DashboardResponse:
         with connection(self._database_path) as database:
-            capital_row = database.execute("SELECT capital FROM account WHERE id = 1").fetchone()
+            capital_row = database.execute("SELECT capital, annual_rate_percent FROM account WHERE id = 1").fetchone()
             positions = database.execute("""
                 SELECT p.id, p.exchange, p.instrument, p.side, p.quantity, p.entry_price,
                        c.product, c.name, c.month, c.expiry, c.underlying, c.multiplier, c.option_type, c.strike,
@@ -141,6 +140,7 @@ class DashboardSnapshot:
                 ORDER BY p.id
             """).fetchall()
         capital = capital_row["capital"] if capital_row else None
+        rate = (capital_row["annual_rate_percent"] if capital_row else None) or "1.5"
         market_snapshot = self._market_router.snapshot(position_instruments(position) for position in positions)
         positions_with_quotes = [
             (position, picker_product(position), quotes)
@@ -167,7 +167,7 @@ class DashboardSnapshot:
             ))
         valuation = value_account(
             Decimal(capital) if capital is not None else None, valuation_positions, quote_mode=self._quote_mode,
-            get_rate=self._get_rate,
+            annual_rate=float(Decimal(rate) / 100),
         )
         rows: list[DashboardPosition] = []
         for (position, product, quotes), valued in zip(positions_with_quotes, valuation.positions, strict=True):
@@ -190,7 +190,7 @@ class DashboardSnapshot:
                 "replay_supported": quotes.source is not None,
                 "quote_source": quotes.source if valued.quote else None,
                 "underlying_source": quotes.underlying_source,
-                "greeks_rate_date": valued.greeks_rate_date.isoformat() if valued.greeks_rate_date else None,
+                "greeks_quality": valued.greeks_quality,
                 "greeks_model": valued.greeks_model,
                 "quote_mode": quotes.mode or self._quote_mode,
                 "quote": _quote_fields(valued.quote),
@@ -205,6 +205,7 @@ class DashboardSnapshot:
                 "code": group.code,
                 "name": group.name,
                 "position_count": group.position_count,
+                "has_estimates": group.has_estimates,
                 "metrics": {
                     field: {"value": amount(exposure.value), "covered_count": exposure.covered_count}
                     for field, exposure in group.metrics.items()
@@ -228,6 +229,7 @@ class DashboardSnapshot:
                 "price_tick": SILVER_REPLAY.price_tick,
             },
             "capital": capital,
+            "annual_rate_percent": rate,
             "market": {
                 "source": market_snapshot.primary.source,
                 "mode": market_snapshot.primary.mode,
@@ -245,6 +247,7 @@ class DashboardSnapshot:
                 "valued_count": valuation.valued_count,
                 "estimated_equity": amount(valuation.estimated_equity),
                 "gross_exposure": amount(valuation.gross_exposure),
+                "has_estimates": any(row["greeks_quality"] == "estimated" for row in rows),
                 "gross_leverage": amount(valuation.gross_leverage),
                 "leverage_covered_count": valuation.leverage_covered_count,
             },

@@ -19,11 +19,10 @@ flowchart TB
     VIEW["看板快照<br/>dashboard_snapshot.py"]:::entry
     CAT["合约目录与选择规则<br/>catalog.py / products.py"]:::data
     DB["SQLite 访问<br/>database.py"]:::data
-    STORE[("账户与持仓<br/>合约目录与中债利率")]:::data
+    STORE[("账户与持仓<br/>合约目录与手录利率")]:::data
     ROUTER["行情路由与订阅<br/>market_routing.py"]:::market
     STREAM["CTP 推送适配器<br/>market.py"]:::market
     SNAP["HTTP 快照适配器<br/>snapshots.py"]:::market
-    RATES["中债国债利率<br/>rates.py"]:::data
     GREEKS["IV 与 Greeks<br/>greeks.py"]:::valuation
     VALUE["持仓估值与账户汇总<br/>valuation.py"]:::valuation
     UI <-->|" HTTP / WebSocket "| API
@@ -37,11 +36,9 @@ flowchart TB
     ROUTER -->|" 订阅 / Tick "| STREAM
     ROUTER -->|" 查询 / 快照 "| SNAP
     ROUTER -->|" 报价配对 "| GREEKS
-    VIEW -->|" 持仓、报价与利率查询 "| VALUE
-    VALUE -->|" 估值日期 "| RATES
+    VIEW -->|" 持仓、报价与年化利率 "| VALUE
     VALUE -->|" 定价输入 "| GREEKS
     CAT --> DB
-    RATES --> DB
     DB <--> STORE
     classDef entry fill: #e7f0ff, stroke: #3b6cb4, color: #112b4d
     classDef data fill: #fff4db, stroke: #b08029, color: #48320c
@@ -87,14 +84,14 @@ sequenceDiagram
         S ->> D: 读取本金、持仓及合约条款
         S ->> M: 选取合约与标的行情
         M -->> S: 报价、来源、状态及可用的定价输入
-        S ->> V: 提供持仓、配对报价和利率查询
+        S ->> V: 提供持仓、配对报价和年化利率
         V -->> S: 逐笔估值、账户汇总及标的 Greeks
         S -->> A: 组装公开字段
         A -->> U: 推送完整 JSON
     end
 ```
 
-- **应用生命周期**。`lifespan()` 初始化账户表和目录、恢复已有持仓的订阅，再启动利率缓存和行情适配器。退出时先等待目录刷新任务结束，再关闭行情适配器。
+- **应用生命周期**。`lifespan()` 初始化账户表和目录、恢复已有持仓的订阅，再启动行情适配器。退出时先等待目录刷新任务结束，再关闭行情适配器。
   `market.py` 负责在 CTP 重新登录后同步所需合约。
 - **表单和写入**。`GET /api/contracts/exchanges`、`GET /api/contracts/products`、`GET /api/contracts` 为表单提供选项。
   `POST /api/contracts`、`POST /api/contracts/refresh`、`POST /api/market-metadata/sync`
@@ -152,16 +149,15 @@ flowchart LR
 | [`snapshots.py`](../dashboard/snapshots.py)           | `SinaSnapshots` 默认每五秒轮询订阅代码。当前默认配置只给期货和股指这一路设置新浪订阅。`OpenCTPSnapshots` 按缺价或收盘计算需要访问 OpenCTP `prices`，立即返回缓存，后台补齐。                                                                                                                                                           |
 | [`market_routing.py`](../dashboard/market_routing.py) | ETF、期货及股指按各自的市场规则订阅、选源和配对。`MarketRouter` 合并并去重 OpenCTP 所需代码，按输入顺序返回逐笔报价与定价输入。ETF 开市时逐合约优先取南华期货 30 秒内的有效价，其次方正中期，缺价或休市时用 OpenCTP。商品和股指盘中使用新浪报价，休市时有合格的期权与标的收盘配对才切到 OpenCTP。SimNow 回放不订阅数字代码的现货指数。 |
 | [`catalog.py`](../dashboard/catalog.py)               | 从 OpenCTP `markets`、`products`、`times` 和 `instruments` 同步基础资料。合约用交易所和代码联合识别，中金所股指期权解析到实际指数代码。品种和 ETF 现货有 [`products.py`](../dashboard/products.py) 内置数据。                                                                                                                          |
-| [`rates.py`](../dashboard/rates.py)                   | 查询中债 3 个月国债收益率。读取 SQLite 缓存中估值时点可用的最近曲线，按需安排后台补齐。                                                                                                                                                                                                                                                |
+| [`etf_market.py`](../dashboard/etf_market.py) | 按交易所和代码独立选源，补齐缺价，汇总实际使用的期权和标的来源。 |
 
 ## 估值如何汇合
 
-1. `MarketRouter.snapshot()` 从各路缓存选取报价。`greeks.py` 的 `pricing_inputs()` 检查同一交易日，并对实时或回放配对检查两条
-   Tick 的时差。收盘计算用同日的两个收盘价。默认模式下商品和股指的盘中报价可用于普通估值，当前盘中本地 Greeks 留空。
-2. `dashboard_snapshot.py` 将持仓和行情路由结果交给 `valuation.py`，同时提供合约目录识别的标的和中债利率查询。
-   `valuation.py` 计算期限和利率截止日期，
+1. `MarketRouter.snapshot()` 合并快照需求。`greeks.py` 对 ETF 双实时和回放检查同日与时差，对双快照检查同日。ETF 混合配对按实时侧时刻估值，快照不限年龄，结果标为估算。默认模式下商品和股指的盘中报价可用于普通估值，当前盘中本地 Greeks 留空。
+2. `dashboard_snapshot.py` 将持仓和行情路由结果交给 `valuation.py`，同时提供合约目录识别的标的和手录年化利率。
+   `valuation.py` 计算期限，
    再调用 `greeks.py` 定价。ETF 和股指现货期权采用零分红 Black-Scholes，商品期货期权采用美式二叉树估算。
-   缺少有效配对、利率或无法反解 IV 时，当前本地 Greeks 留空。[定价输入口径](greeks-inputs.md)
+   缺少有效配对或无法反解 IV 时，当前本地 Greeks 留空。[定价输入口径](greeks-inputs.md)
 3. `valuation.py` 优先用有效买卖中间价计算逐笔浮动盈亏，`latest` 在盘口不可用时可回退到最近价。总持仓杠杆率以逐笔绝对敞口之和除以估算账户权益。
    期权敞口使用 Delta 和标的价，本地计算时沿用求 Delta 的标的价。期货及 ETF 现货使用价格乘实际单位数。
    标的 Greeks 按 ETF、指数或商品品种聚合，缺值时返回覆盖笔数。`dashboard_snapshot.py` 将这些结果连同行情来源与时间组装进快照。
@@ -171,10 +167,10 @@ flowchart LR
 | 从哪里开始           | 对应代码                                                                                                                                                                                                                                                                                                                                                                             |
 |----------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | 看页面和维护表单     | [`frontend/index.html`](../frontend/index.html) 为模板，[`frontend/app.js`](../frontend/app.js) 管理状态、HTTP 与 WebSocket，[`frontend/dashboard.css`](../frontend/dashboard.css) 管理样式。[`package.json`](../frontend/package.json) 与 [`package-lock.json`](../frontend/package-lock.json) 固定前端依赖。                                                                       |
-| 跟踪应用组装和持久化 | [`app.py`](../dashboard/app.py) 的 `create_app()` 和 `lifespan()` 是主入口。持仓行情订阅由 [`position_subscriptions.py`](../dashboard/position_subscriptions.py) 管理。[`database.py`](../dashboard/database.py) 管理 SQLite 连接。`app.py` 初始化 `account` 和 `positions`。`catalog.py` 初始化 `contracts`、`contract_sync`、`market_metadata`。`rates.py` 初始化 `cgb_3m_rates`。 |
+| 跟踪应用组装和持久化 | [`app.py`](../dashboard/app.py) 的 `create_app()` 和 `lifespan()` 是主入口。持仓行情订阅由 [`position_subscriptions.py`](../dashboard/position_subscriptions.py) 管理。[`database.py`](../dashboard/database.py) 管理 SQLite 连接。`app.py` 初始化 `account` 和 `positions`。`catalog.py` 初始化 `contracts`、`contract_sync`、`market_metadata`。 |
 | 跟踪看板快照         | [`dashboard_snapshot.py`](../dashboard/dashboard_snapshot.py) 读取本金和持仓、关联行情与估值并生成 HTTP 与 WebSocket 共用的输出。                                                                                                                                                                                                                                                    |
 | 跟踪行情和计算       | [`market_routing.py`](../dashboard/market_routing.py) 的 `replace_subscriptions()` 和 `snapshot()` 连接持仓与 [`market.py`](../dashboard/market.py)、[`snapshots.py`](../dashboard/snapshots.py)。[`greeks.py`](../dashboard/greeks.py) 定价，[`valuation.py`](../dashboard/valuation.py) 输出持仓及账户指标。                                                                       |
 | 检查运行环境与数据源 | [`Dockerfile`](../Dockerfile)、[`compose.yaml`](../compose.yaml)、[`requirements.txt`](../requirements.txt) 和 [`requirements-dashboard.txt`](../requirements-dashboard.txt) 定义构建、运行和依赖。[`ctp_market_data_smoke.py`](../scripts/ctp_market_data_smoke.py) 由 `market-data` 容器独立运行，直连指定 SDK 前置，订阅一个合约，输出首条 Tick 后释放 SDK。                      |
-| 验证端到端行为和模型 | [`test_dashboard.py`](../tests/test_dashboard.py) 用可控行情验证 API、WebSocket、目录、持久化及估值。[`test_greeks.py`](../tests/test_greeks.py) 覆盖模型、利率解析、行情配对以及看板集成。                                                                                                                                                                                          |
+| 验证端到端行为和模型 | [`test_dashboard.py`](../tests/test_dashboard.py) 用可控行情验证 API、WebSocket、目录、持久化及估值。[`test_greeks.py`](../tests/test_greeks.py) 覆盖模型、利率设置、行情配对以及看板集成。                                                                                                                                                                                          |
 
 架构以当前工作区代码为准。[V1 规格](spec.md) 中的当日估算盈亏和情景损益仍是需求，当前页面与 `DashboardResponse` 尚未提供这两项。

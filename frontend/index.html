@@ -28,9 +28,9 @@
           </div>
         <div class="overview" aria-label="账户概要">
           <section class="card">
-            <span>账户本金</span>
+            <span>账户本金 <small v-if="state">· 定价利率 {{ state.annual_rate_percent }}%</small></span>
             <strong>{{ money(state?.capital) }}</strong>
-            <button class="text-button" :disabled="saving" @click="editCapital">设置本金</button>
+            <button class="text-button" :disabled="saving || !state" @click="editCapital">设置本金与利率</button>
           </section>
           <section class="card" title="按当前估值价 × 数量 × 合约乘数计算，多仓为正，空仓为负。期货按合约名义价值计入。">
             <span>持仓总市值</span>
@@ -51,7 +51,7 @@
           </section>
             <section class="card"
                      title="总敞口 ÷ 估算账户权益（本金 + 当前持仓浮盈）。期权按 Delta 换算敞口，各笔持仓取绝对值后相加。">
-                <span>总持仓杠杆率</span>
+                <span>总持仓杠杆率 <small v-if="state?.summary.has_estimates">含估算</small></span>
                 <strong>{{ leverageNumber(state?.summary.gross_leverage) }}</strong>
                 <template v-if="state">
                     <small v-if="state.capital === null">设置本金后计算</small>
@@ -65,10 +65,11 @@
         </div>
 
         <section v-if="capitalEditing" class="panel editor" aria-labelledby="capital-heading">
-          <h2 id="capital-heading">设置账户本金</h2>
+          <h2 id="capital-heading">设置本金与定价利率</h2>
           <form class="form" @submit.prevent="saveCapital">
             <label>本金（人民币）<input :value="capitalInput" @input="capitalInput = $event.target.value" type="number" min="0.01" step="0.01" placeholder="留空可清除本金"></label>
-            <button class="primary" :disabled="saving">保存本金</button>
+            <label>定价年化利率（%）<input type="number" v-model="rateInput" min="-100" max="100" step="0.0001" required></label>
+            <button class="primary" :disabled="saving">保存设置</button>
             <button type="button" :disabled="saving" @click="capitalEditing = false">取消</button>
           </form>
         </section>
@@ -92,7 +93,7 @@
                       <tbody>
                       <tr v-for="group in state.underlying_greeks.groups" :key="group.exchange + ':' + group.code">
                           <th scope="row">
-                              {{ group.name }}
+                              {{ group.name }} <small v-if="group.has_estimates">含估算</small>
                               <small>{{ group.exchange }}
                                   <template v-if="group.name !== group.code"> · {{ group.code }}</template>
                               </small>
@@ -327,8 +328,12 @@
                                     <dd>{{ quoteNumber(position.quote[field.key]) }}</dd>
                                 </div>
                             </dl>
-                            <small v-if="position.greeks_rate_date">
-                              本地计算 · {{ position.greeks_model }} · {{ {live: '盘中', latest: '收盘', replay: '回放'}[position.quote_mode] }} · 利率 {{ position.greeks_rate_date }}
+                            <small v-if="position.greeks_model">
+                              <template v-if="position.greeks_quality === 'estimated'">
+                                快照 {{ displayDay((position.quote_source === 'OpenCTP' ? position.quote : position.underlying_quote)?.trading_day) }} ·
+                              </template>
+                              {{ {live: '实时', snapshot: '快照', estimated: '估算', replay: '回放'}[position.greeks_quality] }}
+                              · {{ position.greeks_model }} · 年化 {{ state.annual_rate_percent }}%
                             </small>
                             <small v-else-if="position.quote_mode === 'live' || position.quote_source === 'OpenCTP'">新浪财经快照</small>
                         </template>

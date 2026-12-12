@@ -1,6 +1,6 @@
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass, replace
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Literal
 
@@ -8,7 +8,6 @@ from dashboard.catalog import CHINA
 from dashboard.greeks import PRICING_MODELS, PricingModel
 from dashboard.market import Quote
 from dashboard.market_routing import PositionQuotes
-from dashboard.rates import TreasuryRate
 
 UnderlyingMetric = Literal["delta", "gamma", "theta", "vega", "strike_delta"]
 
@@ -48,7 +47,7 @@ class PositionValuation:
     pnl: Decimal | None
     quote: Quote | None
     greeks_model: PricingModel | None
-    greeks_rate_date: date | None
+    greeks_quality: str | None
 
 
 @dataclass(frozen=True)
@@ -58,6 +57,7 @@ class UnderlyingGreeks:
     name: str
     position_count: int
     metrics: dict[UnderlyingMetric, GreekExposure]
+    has_estimates: bool
 
 
 @dataclass(frozen=True)
@@ -80,11 +80,11 @@ class _LocalGreeks:
     quote: Quote
     underlying_price: float
     model: PricingModel
-    rate_date: date
+    quality: str
 
 
 def _calculate_greeks(
-    position: PositionForValuation, get_rate: Callable[[date], TreasuryRate | None],
+    position: PositionForValuation, annual_rate: float,
 ) -> _LocalGreeks | None:
     quote = position.quotes.quote
     pricing = position.quotes.greeks_inputs
@@ -100,18 +100,13 @@ def _calculate_greeks(
     years = (expiration - at).total_seconds() / (365 * 86400)
     if years <= 0:
         return None
-    # 夜盘回放在 21:00 后可以使用当天已经公布的利率曲线。
-    rate_cutoff = at.date() + timedelta(days=1) if at.time() >= time(21) else at.date()
-    interest = get_rate(rate_cutoff)
-    if interest is None:
-        return None
     calculated = PRICING_MODELS[model](
-        pricing.underlying_price, position.strike, years, interest.annual_rate,
+        pricing.underlying_price, position.strike, years, annual_rate,
         pricing.option_price, position.option_type,
     )
     if calculated is None:
         return None
-    return _LocalGreeks(replace(quote, **asdict(calculated)), pricing.underlying_price, model, interest.curve_date)
+    return _LocalGreeks(replace(quote, **asdict(calculated)), pricing.underlying_price, model, pricing.quality)
 
 
 def _sum_position_greeks(
@@ -175,7 +170,7 @@ def _gross_position_exposure(
 
 def value_account(
     capital: Decimal | None, positions: Iterable[PositionForValuation], *, quote_mode: str,
-    get_rate: Callable[[date], TreasuryRate | None] | None = None,
+    annual_rate: float,
 ) -> AccountValuation:
     """返回账户汇总、标的 Greeks 及与输入顺序一致的逐笔估值。"""
     valued_positions = []
@@ -185,7 +180,7 @@ def value_account(
     groups: dict[tuple[str, str], tuple[str, list[tuple[PositionForValuation, PositionValuation]]]] = {}
     unidentified_count = 0
     for position in positions:
-        local_greeks = _calculate_greeks(position, get_rate) if get_rate is not None else None
+        local_greeks = _calculate_greeks(position, annual_rate)
         quote = local_greeks.quote if local_greeks is not None else position.quotes.quote
         mark, mark_source = _mark(quote, quote_mode)
         # 模型和报价使用合约标的单位，手数乘合约乘数后才得到持仓对应的实际单位数。
@@ -201,7 +196,7 @@ def value_account(
             pnl=pnl,
             quote=quote,
             greeks_model=local_greeks.model if local_greeks is not None else None,
-            greeks_rate_date=local_greeks.rate_date if local_greeks is not None else None,
+            greeks_quality=local_greeks.quality if local_greeks is not None else None,
         )
         valued_positions.append(valued)
 
@@ -239,7 +234,8 @@ def value_account(
         gross_leverage=gross_leverage,
         leverage_covered_count=len(exposures),
         underlying_greeks=[
-            UnderlyingGreeks(exchange, code, name, len(legs), _sum_position_greeks(legs))
+            UnderlyingGreeks(exchange, code, name, len(legs), _sum_position_greeks(legs),
+                             any(row.greeks_quality == "estimated" for _, row in legs))
             for (exchange, code), (name, legs) in sorted(groups.items())
         ],
         unidentified_count=unidentified_count,
