@@ -65,6 +65,13 @@ class Contract:
     price_tick: float | None = None
 
 
+@dataclass(frozen=True)
+class GreeksUnderlying:
+    exchange: str
+    code: str
+    name: str
+
+
 class CatalogItem(TypedDict):
     exchange: str
     instrument: str
@@ -377,9 +384,13 @@ class ContractCatalog:
                     code = row["underlying"]
                     names.setdefault(code, f"{code} ETF期权")
             return names
+        return self._product_names(exchange, self._metadata.get("products", ()))
+
+    @staticmethod
+    def _product_names(exchange: str, products: Sequence[Mapping[str, Any]]) -> dict[str, str]:
         return {
             row["ProductID"]: row["ProductName"]
-            for row in self._metadata.get("products", ())
+            for row in products
             if row["ExchangeID"] == exchange and row.get("ProductClass") in SUPPORTED_CLASSES
                and row.get("ProductID") and row.get("ProductName")
         } or PRODUCTS[exchange]
@@ -389,31 +400,82 @@ class ContractCatalog:
             return PRODUCTS[exchange].get(product, f"{product} ETF期权")
         return self.product_names(exchange).get(product) or PRODUCTS[exchange].get(product)
 
-    def greeks_underlying(
+    def greeks_underlyings(
+        self, database: Connection, contracts: Sequence[Row | Mapping[str, str]],
+    ) -> list[GreeksUnderlying | None]:
+        """在调用方的读事务内批量识别标的，结果与输入逐笔对应，非期权或无法识别时为空。"""
+        keys = [
+            (row["exchange"], row["underlying"], row["product"]) if row["option_type"] else None
+            for row in contracts
+        ]
+        options = {key for key in keys if key is not None}
+        requested = {(exchange, code) for exchange, code, _ in options
+                     if exchange not in SECURITIES_EXCHANGES and exchange != "CFFEX" and code}
+        futures = self._futures_products(database, requested)
+        # 品种资料也会在后台替换，分组名称和旧目录回退使用本次读事务中的版本。
+        exchanges = {exchange for exchange, _, _ in options} - SECURITIES_EXCHANGES
+        metadata: list[dict[str, Any]] = []
+        if exchanges:
+            row = database.execute("SELECT payload FROM market_metadata WHERE endpoint = 'products'").fetchone()
+            if row:
+                metadata = json.loads(row["payload"])
+        names = {exchange: self._product_names(exchange, metadata) for exchange in exchanges}
+        roots: dict[tuple[str, str], str] = {}
+        for item in metadata:
+            code = item.get("ProductID")
+            if item.get("ProductClass") == "1" and isinstance(code, str):
+                roots.setdefault((item["ExchangeID"], code.casefold()), code)
+
+        groups = {
+            (exchange, code, product): self._greeks_underlying(
+                exchange, code, product, futures.get((exchange, code)), names.get(exchange, {}), roots,
+            )
+            for exchange, code, product in options
+        }
+        return [groups[key] if key is not None else None for key in keys]
+
+    @staticmethod
+    def _futures_products(database: Connection, requested: set[tuple[str, str]]) -> dict[tuple[str, str], str]:
+        products: dict[tuple[str, str], str] = {}
+        if requested:
+            # 一个 JSON 参数承载去重后的标的，按交易所与代码走 contracts_by_code 索引。
+            # 已下架的期货仍可识别存量持仓。保留原始大小写，以便同一批内区分 ag 和 AG。
+            matches = database.execute("""
+                WITH requested AS (
+                    SELECT json_extract(value, '$[0]') AS exchange, json_extract(value, '$[1]') AS code
+                    FROM json_each(?)
+                )
+                SELECT r.exchange, r.code, c.product
+                FROM requested AS r JOIN contracts AS c
+                  ON c.exchange = r.exchange AND c.instrument = r.code COLLATE NOCASE
+                WHERE c.option_type = ''
+                ORDER BY (c.instrument = r.code) DESC, c.catalog_imported DESC, c.instrument
+            """, (json.dumps(sorted(requested)),))
+            for row in matches:
+                products.setdefault((row["exchange"], row["code"]), row["product"])
+        return products
+
+    def _greeks_underlying(
         self, exchange: str, underlying: str, option_product: str, futures_product: str | None,
-    ) -> tuple[str, str] | None:
+        names: Mapping[str, str], roots: Mapping[tuple[str, str], str],
+    ) -> GreeksUnderlying | None:
         if exchange in SECURITIES_EXCHANGES:
             if not underlying.isdecimal() or len(underlying) != 6:
                 return None
             name = self.product_name(exchange, underlying) or underlying
-            return underlying, name.removesuffix("期权").strip()
+            return GreeksUnderlying(exchange, underlying, name.removesuffix("期权").strip())
         if exchange == "CFFEX":
             if not underlying.isdecimal():
                 return None
-            name = self.product_name(exchange, option_product) or underlying
-            return underlying, name.removesuffix("股指期权").removesuffix("指数期权")
+            name = names.get(option_product) or PRODUCTS[exchange].get(option_product) or underlying
+            return GreeksUnderlying(exchange, underlying, name.removesuffix("股指期权").removesuffix("指数期权"))
         if not futures_product:
             # 回放和旧目录可能只有持仓期权，通过期货品种目录验证标的代码前缀。
             match = FUTURES_CODE.fullmatch(underlying)
             if not match or not 1 <= int(match[3]) <= 12:
                 return None
             root = match[1].casefold()
-            futures_product = next((
-                code
-                for row in self._metadata.get("products", ())
-                if row["ExchangeID"] == exchange and row.get("ProductClass") == "1"
-                and isinstance((code := row.get("ProductID")), str) and code.casefold() == root
-            ), None)
+            futures_product = roots.get((exchange, root))
             if not futures_product:
                 futures_product = next((
                     code for code, name in PRODUCTS[exchange].items()
@@ -421,8 +483,8 @@ class ContractCatalog:
                 ), None)
             if not futures_product:
                 return None
-        name = self.product_name(exchange, futures_product) or futures_product.upper()
-        return futures_product.upper(), name
+        name = names.get(futures_product) or PRODUCTS[exchange].get(futures_product) or futures_product.upper()
+        return GreeksUnderlying(exchange, futures_product.upper(), name)
 
     def trading_sessions(self, exchange: str, product: str) -> list[tuple[time, time]]:
         # 只从本地基础资料读取交易时段，保留跨午夜的起止时间供行情路由判断。

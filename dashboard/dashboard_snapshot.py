@@ -127,18 +127,16 @@ class DashboardSnapshot:
 
     def build(self) -> DashboardResponse:
         with connection(self._database_path) as database:
+            # 目录可能在后台刷新，持仓条款和标的品种必须来自同一个读事务。
+            database.execute("BEGIN")
             capital_row = database.execute("SELECT capital, annual_rate_percent FROM account WHERE id = 1").fetchone()
             positions = database.execute("""
                 SELECT p.id, p.exchange, p.instrument, p.side, p.quantity, p.entry_price,
-                       c.product, c.name, c.month, c.expiry, c.underlying, c.multiplier, c.option_type, c.strike,
-                       (SELECT u.product FROM contracts AS u
-                        WHERE u.exchange = c.exchange AND u.instrument = c.underlying COLLATE NOCASE
-                          AND u.option_type = ''
-                        ORDER BY (u.instrument = c.underlying) DESC, u.catalog_imported DESC, u.instrument
-                        LIMIT 1) AS futures_product
+                       c.product, c.name, c.month, c.expiry, c.underlying, c.multiplier, c.option_type, c.strike
                 FROM positions AS p JOIN contracts AS c USING (exchange, instrument)
                 ORDER BY p.id
             """).fetchall()
+            groups = self._contract_catalog.greeks_underlyings(database, positions)
         capital = capital_row["capital"] if capital_row else None
         rate = (capital_row["annual_rate_percent"] if capital_row else None) or "1.5"
         market_snapshot = self._market_router.snapshot(position_instruments(position) for position in positions)
@@ -147,19 +145,13 @@ class DashboardSnapshot:
             for position, quotes in zip(positions, market_snapshot.positions, strict=True)
         ]
         valuation_positions = []
-        for position, product, quotes in positions_with_quotes:
-            group = None
-            if position["option_type"]:
-                group = self._contract_catalog.greeks_underlying(
-                    position["exchange"], position["underlying"], product, position["futures_product"],
-                )
+        for (position, _, quotes), group in zip(positions_with_quotes, groups, strict=True):
             valuation_positions.append(PositionForValuation(
                 side=position["side"],
                 quantity=position["quantity"],
                 multiplier=position["multiplier"],
                 entry_price=Decimal(position["entry_price"]),
                 quotes=quotes,
-                exchange=position["exchange"],
                 option_type=position["option_type"],
                 strike=position["strike"],
                 expiry=position["expiry"],

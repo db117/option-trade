@@ -4,7 +4,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Literal
 
-from dashboard.catalog import CHINA
+from dashboard.catalog import CHINA, GreeksUnderlying
 from dashboard.greeks import PRICING_MODELS, PricingModel
 from dashboard.market import Quote
 from dashboard.market_routing import PositionQuotes
@@ -19,11 +19,10 @@ class PositionForValuation:
     multiplier: int
     entry_price: Decimal
     quotes: PositionQuotes
-    exchange: str
     option_type: str
     strike: float | None
     expiry: str
-    greeks_underlying: tuple[str, str] | None
+    greeks_underlying: GreeksUnderlying | None
 
     @property
     def signed_quantity(self) -> int:
@@ -208,8 +207,8 @@ def value_account(
             if position.greeks_underlying is None:
                 unidentified_count += 1
             else:
-                code, name = position.greeks_underlying
-                _, legs = groups.setdefault((position.exchange, code), (name, []))
+                group = position.greeks_underlying
+                _, legs = groups.setdefault((group.exchange, group.code), (group.name, []))
                 legs.append((position, valued))
 
     count = len(valued_positions)
