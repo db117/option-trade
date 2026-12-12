@@ -12,7 +12,7 @@
         <h1>期权持仓看板</h1>
         <div class="feeds" aria-label="行情连接">
           <div v-for="feed in state?.market.feeds" :key="feed.market" class="feed">
-            <span class="badge">{{ feed.mode === 'replay' ? feed.source + ' 回放' : feed.market + ' · ' + feed.source }}</span>
+            <span class="badge">{{ feedLabel(feed) }}</span>
             <span class="feed-status" :data-connected="connected && feed.status === 'connected'">{{ connectionLabel(feed) }}</span>
           </div>
         </div>
@@ -290,12 +290,11 @@
                             <template v-if="position.underlying"> · {{ position.underlying }}</template>
                             <template v-if="position.underlying_quote?.last != null">
                                 · 标的价 {{ quoteNumber(position.underlying_quote.last) }}
-                                <template
-                                        v-if="position.underlying_source && position.underlying_source !== position.quote_source">
-                                    · {{ position.underlying_source }}
-                                    <template v-if="position.underlying_source === 'OpenCTP'">
-                                        {{ displayDay(position.underlying_quote.trading_day) }}
-                                    </template>
+                            </template>
+                            <template v-if="position.underlying_source && position.underlying_source !== position.quote_source">
+                                · 标的来源 {{ position.underlying_source }}
+                                <template v-if="position.underlying_source === 'OpenCTP'">
+                                    {{ displayDay(position.underlying_quote.trading_day) }}
                                 </template>
                             </template>
                         </small>

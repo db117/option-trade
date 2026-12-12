@@ -4,7 +4,7 @@ import re
 import sys
 from collections.abc import Callable, Mapping, Sequence, Set
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime
 from threading import Condition, Lock, Thread
 from time import monotonic
@@ -228,6 +228,13 @@ class SinaSnapshots:
 INDEX_QUOTE_MARKET = "index"
 
 
+@dataclass(frozen=True)
+class SnapshotBatch:
+    status: str
+    quotes: Mapping[tuple[str, str], Quote]
+    initial: frozenset[tuple[str, str]] = frozenset()
+
+
 class OpenCTPSnapshots:
     """按估值缺口获取 OpenCTP 快照，后台更新内存中的最近有效报价。"""
 
@@ -245,7 +252,7 @@ class OpenCTPSnapshots:
     def close(self) -> None:
         self._worker.shutdown()
 
-    def get(self, instruments: Mapping[tuple[str, str], datetime | None]) -> tuple[str, dict[tuple[str, str], Quote]]:
+    def get(self, instruments: Mapping[tuple[str, str], datetime | None]) -> SnapshotBatch:
         """立即返回已缓存的报价，并为需要更新的合约安排一批远程请求。"""
         with self._lock:
             now = monotonic()
@@ -260,7 +267,10 @@ class OpenCTPSnapshots:
                 self._job = self._worker.submit(self._load, batch)
             status = "connecting" if self._job and not self._job.done() else "no_quotes"
             quotes = {key: self._quotes[key] for key in instruments if key in self._quotes}
-            return ("connected" if quotes else status), quotes
+            # 首次请求结束后，无论是否取到价格，_load 都会登记下一次刷新时间。
+            # 等待前一批完成的代码也在首次获取中，重试和后台刷新不再计入。
+            initial = frozenset(key for key in instruments if key not in self._retry_at)
+            return SnapshotBatch("connected" if quotes else status, quotes, initial)
 
     def _load(self, keys: Mapping[tuple[str, str], datetime | None]) -> None:
         params = {"instruments": ",".join(sorted({code for _, code in keys}))}

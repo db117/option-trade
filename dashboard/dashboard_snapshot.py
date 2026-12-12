@@ -187,7 +187,8 @@ class DashboardSnapshot:
                 "option_type": position["option_type"],
                 "strike": position["strike"],
                 "product_name": self._contract_catalog.product_name(position["exchange"], product),
-                "replay_supported": quotes.source is not None,
+                # 仅未接入的市场没有报价模式，已接入但缺价时来源也可能为空。
+                "replay_supported": quotes.mode is not None,
                 "quote_source": quotes.source if valued.quote else None,
                 "underlying_source": quotes.underlying_source,
                 "greeks_quality": valued.greeks_quality,

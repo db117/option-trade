@@ -8,10 +8,10 @@ from typing import Protocol
 from zoneinfo import ZoneInfo
 
 from dashboard.catalog import SECURITIES_EXCHANGES
-from dashboard.etf_market import EtfSelection, fresh_etf_quote, with_external_greeks
+from dashboard.etf_market import EtfSelection, EtfSelectionResult, fresh_etf_quote, with_external_greeks
 from dashboard.greeks import FUTURES_MODEL, SPOT_MODEL, PricingInputs, PricingModel, etf_pricing_inputs, pricing_inputs
 from dashboard.market import Quote
-from dashboard.snapshots import INDEX_QUOTE_MARKET
+from dashboard.snapshots import INDEX_QUOTE_MARKET, SnapshotBatch
 
 FUTURES_SOURCE = "SimNow"
 ETF_SOURCE = "OpenCTP TTS"
@@ -48,7 +48,7 @@ class SnapshotAdapter(Protocol):
     def start(self) -> None: ...
     def close(self) -> None: ...
 
-    def get(self, instruments: Mapping[_QuoteKey, datetime | None]) -> tuple[str, Mapping[_QuoteKey, Quote]]: ...
+    def get(self, instruments: Mapping[_QuoteKey, datetime | None]) -> SnapshotBatch: ...
 
 
 @dataclass(frozen=True)
@@ -153,15 +153,11 @@ class MarketRouter:
         needed = futures.openctp_keys()
         if etf is not None:
             needed.update(etf.openctp_keys())
-        snapshot_status = "idle"
-        openctp: Mapping[_QuoteKey, Quote] = {}
-        if self._openctp is not None and needed:
-            snapshot_status, openctp = self._openctp.get(needed)
-
-        primary, quotes = futures.resolve(openctp, snapshot_status)
+        batch = self._openctp.get(needed) if self._openctp is not None and needed else SnapshotBatch("idle", {})
+        primary, quotes = futures.resolve(batch.quotes, batch.status)
         feeds = [primary]
         if etf is not None:
-            status, etf_quotes = etf.resolve(openctp, snapshot_status)
+            status, etf_quotes = etf.resolve(batch)
             feeds.append(status)
             quotes.update(etf_quotes)
         unavailable = PositionQuotes(None, None, None)
@@ -327,7 +323,7 @@ class _EtfMarket:
             close_times[exchange] = _day_close(hours or _DEFAULT_CASH_SESSIONS)
         selection = EtfSelection.choose(
             positions, now, closed_exchanges, self.live, self.local_greeks,
-            _OPENCTP if self.use_openctp else feed.source,
+            _OPENCTP if self.use_openctp else feed.source, self.mode,
         )
         return _EtfSnapshot(feed, quotes, positions, now, selection, closed_exchanges,
                             close_times, self.local_greeks, self.use_openctp)
@@ -345,36 +341,32 @@ class _EtfSnapshot:
     local_greeks: bool
     use_openctp: bool
 
-    def openctp_keys(self) -> dict[_QuoteKey, datetime | None]:
-        return self.selection.missing if self.use_openctp else {}
+    def openctp_keys(self) -> Mapping[_QuoteKey, datetime | None]:
+        return self.selection.requests if self.use_openctp else {}
 
-    def resolve(
-        self, openctp: Mapping[_QuoteKey, Quote], snapshot_status: str,
-    ) -> tuple[FeedStatus, dict[PositionInstruments, PositionQuotes]]:
-        selected = self.selection.resolve(openctp if self.use_openctp else None, self.quotes)
-        routed = {position: self._resolve_position(position, selected) for position in dict.fromkeys(self.positions)}
-        sources = self.selection.sources(selected)
-        feed = self.feed
-        if any(source in self.selection.live_sources for source in sources):
-            feed = replace(feed, source=" / ".join(sources), mode="live", status="connected")
-        elif self.use_openctp:
-            feed = replace(feed, source=_OPENCTP, status="connected" if sources else
-                           ("no_quotes" if snapshot_status == "connected" else snapshot_status))
+    def resolve(self, batch: SnapshotBatch) -> tuple[FeedStatus, dict[PositionInstruments, PositionQuotes]]:
+        if self.use_openctp:
+            result = self.selection.resolve(batch.quotes, batch.initial)
+        else:
+            # 新浪和回放按代码返回，转换为本次 ETF 请求的交易所与代码。
+            requests = self.selection.requests
+            prices = {key: self.quotes[key[1]] for key in requests if key[1] in self.quotes}
+            initial = frozenset(requests) if self.feed.status == "connecting" else frozenset()
+            result = self.selection.resolve(prices, initial)
+        routed = {position: self._resolve_position(position, result) for position in dict.fromkeys(self.positions)}
+        feed = replace(self.feed, source=" / ".join(result.sources), mode=result.mode, status=result.status)
         return feed, routed
 
-    def _resolve_position(
-        self, position: PositionInstruments, selected: Mapping[_QuoteKey, tuple[str, Quote | None]],
-    ) -> PositionQuotes:
+    def _resolve_position(self, position: PositionInstruments, result: EtfSelectionResult) -> PositionQuotes:
         local = self.local_greeks and bool(position.underlying)
-        source, quote = selected[position.exchange, position.instrument]
-        underlying_source, underlying = selected.get((position.exchange, position.underlying), (None, None))
-        if underlying is None:
-            underlying_source = None
-        live = source in self.selection.live_sources
-        mode = "live" if live else self.feed.mode
+        contract = result.quotes[position.exchange, position.instrument]
+        spot = result.quotes.get((position.exchange, position.underlying))
+        source, quote, mode = contract.source, contract.quote, contract.mode
+        underlying = spot.quote if spot else None
+        underlying_source = spot.source if spot else None
         greeks = None if local else self.quotes.get(position.instrument)
         if quote is not None and greeks is not None:
-            if (live and fresh_etf_quote(greeks, self.now)) or (
+            if (contract.live and fresh_etf_quote(greeks, self.now)) or (
                 source == _OPENCTP and quote.trading_day == greeks.trading_day
             ):
                 quote = with_external_greeks(quote, greeks)
@@ -389,8 +381,8 @@ class _EtfSnapshot:
             inputs = pricing_inputs(quote, underlying, mode, self.now, same_live_session=False, closing_snapshot=False)
         else:
             inputs = etf_pricing_inputs(
-                quote, underlying, self.now, close_time, option_live=live,
-                spot_live=underlying_source in self.selection.live_sources,
+                quote, underlying, self.now, close_time, option_live=contract.live,
+                spot_live=spot is not None and spot.live,
                 closed=position.exchange in self.closed_exchanges,
             )
         return PositionQuotes(source, quote, underlying, mode, underlying_source, inputs, SPOT_MODEL, close_time)

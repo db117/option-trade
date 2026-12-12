@@ -132,6 +132,8 @@ class DashboardTest(unittest.TestCase):
             catalog = ContractCatalog(database, lambda *_: [])
             app = create_app(database, Replay(), catalog=catalog, etf_market=etf_market)
             with TestClient(app) as client:
+                feed = client.get("/api/dashboard").json()["market"]["feeds"][1]
+                self.assertEqual((feed["source"], feed["status"]), ("", "idle"))
                 products = client.get("/api/contracts/products", params={"exchange": "SSE"}).json()["items"]
                 self.assertIn({"code": "510050_spot", "name": "上证50ETF现货"}, products)
                 contracts = client.get("/api/contracts", params={"exchange": "SSE", "product": "510050_spot"}).json()
@@ -149,6 +151,14 @@ class DashboardTest(unittest.TestCase):
                                  ("510050_spot", 100, "10"))
                 self.assertEqual(client.get("/api/dashboard").json()["underlying_greeks"],
                                  {"groups": [], "unidentified_count": 0})
+                etf_market.quotes.clear()
+                state = client.get("/api/dashboard").json()
+                feed = state["market"]["feeds"][1]
+                self.assertEqual((feed["source"], feed["status"]), ("", "no_quotes"))
+                missing, = state["positions"]
+                self.assertTrue(missing["replay_supported"])
+                self.assertIsNone(missing["quote_source"])
+                self.assertIsNone(missing["mark"])
 
     def test_index_uses_a_new_script_url_when_app_js_changes(self):
         with TemporaryDirectory() as directory:

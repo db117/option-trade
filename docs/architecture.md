@@ -146,10 +146,20 @@ flowchart LR
 | 模块                                                  | 外部输入及处理                                                                                                                                                                                                                                                                                                                         |
 |-------------------------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | [`market.py`](../dashboard/market.py)                 | `CtpReplay` 同时接柜台实时和开发回放。柜台用 `openctp-ctpopt`，SimNow 用 `ctp-python`，OpenCTP TTS 用 `openctp-tts`。SDK Tick 归一为 `Quote`，统一保存交易日、自然日、时刻及盘口。                                                                                                                                                     |
-| [`snapshots.py`](../dashboard/snapshots.py)           | `SinaSnapshots` 默认每五秒轮询订阅代码。当前默认配置只给期货和股指这一路设置新浪订阅。`OpenCTPSnapshots` 按缺价或收盘计算需要访问 OpenCTP `prices`，立即返回缓存，后台补齐。                                                                                                                                                           |
+| [`snapshots.py`](../dashboard/snapshots.py)           | `SinaSnapshots` 默认每五秒轮询订阅代码。当前默认配置只给期货和股指这一路设置新浪订阅。`OpenCTPSnapshots` 按缺价或收盘计算需要访问 OpenCTP `prices`，立即返回缓存，后台补齐。 批量结果通过 `initial` 标出尚未完成首次获取的代码，重试与后台刷新不重复标记。 |
 | [`market_routing.py`](../dashboard/market_routing.py) | ETF、期货及股指按各自的市场规则订阅、选源和配对。`MarketRouter` 合并并去重 OpenCTP 所需代码，按输入顺序返回逐笔报价与定价输入。ETF 开市时逐合约优先取南华期货 30 秒内的有效价，其次方正中期，缺价或休市时用 OpenCTP。商品和股指盘中使用新浪报价，休市时有合格的期权与标的收盘配对才切到 OpenCTP。SimNow 回放不订阅数字代码的现货指数。 |
 | [`catalog.py`](../dashboard/catalog.py)               | 从 OpenCTP `markets`、`products`、`times` 和 `instruments` 同步基础资料。合约用交易所和代码联合识别，中金所股指期权解析到实际指数代码。品种和 ETF 现货有 [`products.py`](../dashboard/products.py) 内置数据。                                                                                                                          |
-| [`etf_market.py`](../dashboard/etf_market.py) | 按交易所和代码独立选源，补齐缺价，汇总实际使用的期权和标的来源。 |
+| [`etf_market.py`](../dashboard/etf_market.py) | `EtfSelection` 按交易所和报价代码选取实时价，向路由交出缺价代码。补入快照后，逐笔行情与来源汇总共用同一份只读的 `EtfSelectionResult`。只列实际采用的有效来源，按优先级去重。 |
+
+ETF 行情状态只按本次看板快照所需的 ETF 报价判断。期货缓存、其他市场的请求和 Greeks 配对失败均不影响覆盖情况。看板保持 `source`、`mode`、`status` 字段，未采用任何报价时汇总来源为空字符串，逐笔来源为空值。
+
+| ETF 报价覆盖情况 | status | 看板显示 |
+|---|---|---|
+| 无需订阅 | idle | 未订阅 |
+| 尚无有效报价，仍有代码等待首次获取完成 | connecting | 获取中 |
+| 所需报价全部有效 | connected | 正常 |
+| 仅部分有效 | partial | 部分缺价 |
+| 首次获取均已结束，仍无有效报价 | no_quotes | 暂无报价 |
 
 ## 估值如何汇合
 

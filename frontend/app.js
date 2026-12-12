@@ -20,6 +20,13 @@ const statuses = {
   error: "行情连接异常",
   subscription_error: "行情订阅失败",
 };
+const etfStatuses = {
+  idle: "未订阅",
+  connecting: "获取中",
+  connected: "正常",
+  partial: "部分缺价",
+  no_quotes: "暂无报价",
+};
 const snapshotStatuses = {
   idle: "等待持仓",
   connecting: "读取中",
@@ -244,9 +251,15 @@ createApp({
     let socket;
     let retry;
     let stopped = false;
-    // 先判断看板连接是否可用，再按行情模式解释该路行情的状态。
+    function feedLabel(feed) {
+      if (feed.mode === "replay") return (feed.source || feed.market) + " 回放";
+      return feed.source ? feed.market + " · " + feed.source : feed.market;
+    }
+
+    // 看板断开时优先提示；ETF 展示报价覆盖情况，其他市场沿用连接状态。
     function connectionLabel(feed) {
       if (!connected.value) return "等待看板更新";
+      if (feed.market === "ETF 期权") return etfStatuses[feed.status] ?? "等待报价";
       const labels = feed.mode === "latest" ? snapshotStatuses : statuses;
       return labels[feed.status] ?? "等待报价";
     }
@@ -372,7 +385,7 @@ createApp({
     // 将行情的八位日期格式化为年月日，其他格式交由模板原样展示。
     const displayDay = (day) => /^\d{8}$/.test(day) ? `${day.slice(0, 4)}-${day.slice(4, 6)}-${day.slice(6)}` : day;
     return {
-        state, connected, error, capitalEditing, capitalInput, rateInput, positionForm, saving, connectionLabel,
+        state, connected, error, capitalEditing, capitalInput, rateInput, positionForm, saving, feedLabel, connectionLabel,
         editCapital, saveCapital, editPosition, savePosition, removePosition, displayDay, positionLabel,
         metadataSyncing, metadataMessage, syncMetadata,
       // 按人民币格式显示金额，缺失时显示占位符。

@@ -14,7 +14,7 @@ from dashboard.database import connection
 from dashboard.greeks import PricingInputs, american_futures_greeks, european_greeks, pricing_inputs
 from dashboard.market import Quote
 from dashboard.market_routing import NANHUA_SOURCE, MarketRouter, PositionInstruments
-from dashboard.snapshots import INDEX_QUOTE_MARKET, OpenCTPSnapshots
+from dashboard.snapshots import INDEX_QUOTE_MARKET, OpenCTPSnapshots, SnapshotBatch
 from test_dashboard import Replay
 
 DAY = date(2026, 11, 30)
@@ -108,7 +108,7 @@ class GreeksTest(unittest.TestCase):
 
         class Snapshots:
             def get(self, requested):
-                return "connected", {key: quotes[key] for key in requested}
+                return SnapshotBatch("connected", {key: quotes[key] for key in requested})
 
         router = MarketRouter(Replay({}), mode="latest", openctp_snapshots=Snapshots(), local_greeks=True,
                               futures_sessions=lambda *_: [(time(9), time(14, 55))])
@@ -147,7 +147,7 @@ class GreeksTest(unittest.TestCase):
             (missing.exchange, missing.instrument): replace(close, last=0.03, close=0.03),
         }
         snapshots = Mock()
-        snapshots.get.side_effect = lambda keys: (
+        snapshots.get.side_effect = lambda keys: SnapshotBatch(
             "connected", {key: snapshot_quotes[key] for key in keys if key in snapshot_quotes},
         )
         router = MarketRouter(
@@ -272,7 +272,7 @@ class GreeksTest(unittest.TestCase):
         tick = Quote("20261130", "20261130", "10:00:00", 2.97, None, None)
         feed = Replay({SPOT: tick})
         snapshots = Mock()
-        snapshots.get.return_value = "connected", {("SSE", OPTION): old}
+        snapshots.get.return_value = SnapshotBatch("connected", {("SSE", OPTION): old})
         router = MarketRouter(Replay(), etf=Replay(), etf_live={NANHUA_SOURCE: feed},
                               mode="latest", local_greeks=True, openctp_snapshots=snapshots)
         with patch("dashboard.market_routing.datetime", wraps=datetime) as clock:
@@ -284,11 +284,11 @@ class GreeksTest(unittest.TestCase):
             expected = PricingInputs(now.replace(second=0), 0.045, 2.97, "estimated")
             self.assertEqual([row.greeks_inputs for row in result.positions], [expected, expected])
             feed.quotes = {OPTION: replace(tick, last=0.045)}
-            snapshots.get.return_value = "connected", {("SSE", SPOT): replace(old, last=2.97)}
+            snapshots.get.return_value = SnapshotBatch("connected", {("SSE", SPOT): replace(old, last=2.97)})
             self.assertEqual(router.snapshot([position]).positions[0].greeks_inputs, expected)
             feed.quotes.clear()
             prices = {("SSE", OPTION): old, ("SSE", SPOT): tick}
-            snapshots.get.return_value = "connected", prices
+            snapshots.get.return_value = SnapshotBatch("connected", prices)
             self.assertIsNone(router.snapshot([position]).positions[0].greeks_inputs)
             prices["SSE", SPOT] = replace(old, last=2.97)
             self.assertEqual(router.snapshot([position]).positions[0].greeks_inputs.quality, "snapshot")
