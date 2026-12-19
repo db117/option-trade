@@ -150,8 +150,8 @@ flowchart LR
 | 模块                                                  | 外部输入及处理                                                                                                                                                                                                                                                                                                                         |
 |-------------------------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | [`market.py`](../dashboard/market.py)                 | `CtpReplay` 同时接柜台实时和开发回放。柜台用 `openctp-ctpopt`，SimNow 用 `ctp-python`，OpenCTP TTS 用 `openctp-tts`。SDK Tick 归一为 `Quote`，统一保存交易日、自然日、时刻及盘口。                                                                                                                                                     |
-| [`snapshots.py`](../dashboard/snapshots.py)           | `SinaSnapshots` 默认每五秒轮询订阅代码。当前默认配置只给期货和股指这一路设置新浪订阅。`OpenCTPSnapshots` 按缺价或收盘计算需要访问 OpenCTP `prices`，立即返回缓存，后台补齐。 批量结果通过 `initial` 标出尚未完成首次获取的代码，重试与后台刷新不重复标记。 |
-| [`market_routing.py`](../dashboard/market_routing.py) | ETF、期货及股指按各自的市场规则订阅、选源和配对。`MarketRouter` 合并并去重 OpenCTP 所需代码，按输入顺序返回逐笔报价与定价输入。ETF 开市时逐合约优先取南华期货 30 秒内的有效价，其次方正中期，缺价或休市时用 OpenCTP。商品和股指盘中使用新浪报价，休市时有合格的期权与标的收盘配对才切到 OpenCTP。SimNow 回放不订阅数字代码的现货指数。 |
+| [`snapshots.py`](../dashboard/snapshots.py)           | `SinaSnapshots` 默认每五秒轮询商品、股指及其衍生品。`OpenCTPSnapshots` 按缺价或收盘计算需要访问 OpenCTP `prices`，立即返回缓存，后台补齐。 批量结果通过 `initial` 标出尚未完成首次获取的代码，重试与后台刷新不重复标记。 |
+| [`market_routing.py`](../dashboard/market_routing.py) | ETF、期货及股指按各自的市场规则订阅、选源和配对。`MarketRouter` 合并并去重 OpenCTP 所需代码，按输入顺序返回逐笔报价与定价输入。ETF 开市时逐合约优先取南华期货 30 秒内的有效价，其次方正中期，缺价或休市时用 OpenCTP。商品和股指盘中使用新浪报价，休市时切到 OpenCTP，期权与标的收盘价配对成功后才计算 Greeks。SimNow 回放不订阅数字代码的现货指数。 |
 | [`catalog.py`](../dashboard/catalog.py)               | 从 OpenCTP `markets`、`products`、`times` 和 `instruments` 同步基础资料。合约用交易所和代码联合识别，中金所股指期权解析到实际指数代码。品种和 ETF 现货有 [`products.py`](../dashboard/products.py) 内置数据。                                                                                                                          |
 | [`etf_market.py`](../dashboard/etf_market.py) | `EtfSelection` 按交易所和报价代码选取实时价，向路由交出缺价代码。补入快照后，逐笔行情与来源汇总共用同一份只读的 `EtfSelectionResult`。只列实际采用的有效来源，按优先级去重。 |
 
@@ -178,11 +178,10 @@ ETF 行情状态只按本次看板快照所需的 ETF 报价判断。期货缓�
 
 1. `MarketRouter.snapshot()` 合并快照需求。`greeks.py` 对 ETF 双实时和回放检查同日与时差，对双快照检查同日。ETF 混合配对按实时侧时刻估值，快照不限年龄，结果标为估算。默认模式下商品和股指的盘中报价可用于普通估值，当前盘中本地 Greeks 留空。
 2. `dashboard_snapshot.py` 将持仓和行情路由结果交给 `valuation.py`，同时提供合约目录识别的标的和手录年化利率。
-   `valuation.py` 计算期限，
-   再调用 `greeks.py` 定价。ETF 和股指现货期权采用零分红 Black-Scholes，商品期货期权采用美式二叉树估算。
+   `valuation.py` 计算期限并调用 `greeks.py` 定价。原始报价只包含行情，看板快照将本地计算的 IV 与 Greeks 填入报价字段。ETF 和股指现货期权采用零分红 Black-Scholes，商品期货期权采用美式二叉树估算。
    缺少有效配对或无法反解 IV 时，当前本地 Greeks 留空。[定价输入口径](greeks-inputs.md)
 3. `valuation.py` 优先用有效买卖中间价计算逐笔浮动盈亏，`latest` 在盘口不可用时可回退到最近价。总持仓杠杆率以逐笔绝对敞口之和除以估算账户权益。
-   期权敞口使用 Delta 和标的价，本地计算时沿用求 Delta 的标的价。期货及 ETF 现货使用价格乘实际单位数。
+   期权敞口沿用计算 Delta 时的标的价。期货及 ETF 现货使用价格乘实际单位数。
    标的 Greeks 按 ETF、指数或商品品种聚合，缺值时返回覆盖笔数。`dashboard_snapshot.py` 将这些结果连同行情来源与时间组装进快照。
 
 ## 代码入口

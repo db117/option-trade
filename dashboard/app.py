@@ -16,7 +16,7 @@ from typing import Annotated, Literal, NotRequired
 from typing_extensions import TypedDict
 
 from dashboard.catalog import (
-    SILVER_REPLAY, CatalogItem, CatalogUnavailable, Contract, ContractCatalog, InvalidContractSelection, fetch_public,
+    CatalogItem, CatalogUnavailable, Contract, ContractCatalog, InvalidContractSelection, fetch_public,
 )
 from dashboard.dashboard_snapshot import DashboardResponse, DashboardSnapshot, amount
 from dashboard.database import connection
@@ -78,24 +78,21 @@ def create_app(
     static_path: FilePath | None = None,
     catalog: ContractCatalog | None = None,
     *,
-    etf_market: MarketAdapter | None = None,
+    etf_replay: MarketAdapter | None = None,
     etf_live: Mapping[str, MarketAdapter] | None = None,
     openctp_snapshots: SnapshotAdapter | None = None,
-    local_greeks: bool = False,
     quote_mode: str = "replay",
 ) -> FastAPI:
     # 组装看板的 HTTP 和 WebSocket 入口。行情与合约目录可以替换，便于使用可控数据测试。
     contract_catalog = catalog if catalog is not None else ContractCatalog(database_path)
     market_router = MarketRouter(
-        market, etf=etf_market, etf_live=etf_live, etf_sessions=contract_catalog.etf_sessions,
-        openctp_snapshots=openctp_snapshots, mode=quote_mode, local_greeks=local_greeks,
+        market, etf_replay=etf_replay, etf_live=etf_live, etf_sessions=contract_catalog.etf_sessions,
+        openctp_snapshots=openctp_snapshots, mode=quote_mode,
         futures_sessions=contract_catalog.trading_sessions,
     )
 
     subscriptions = PositionSubscriptions(database_path, market_router)
-    snapshot = DashboardSnapshot(
-        database_path, contract_catalog, market_router, quote_mode=quote_mode,
-    )
+    snapshot = DashboardSnapshot(database_path, contract_catalog, market_router)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -113,15 +110,7 @@ def create_app(
             """)
             if "annual_rate_percent" not in {row["name"] for row in database.execute("PRAGMA table_info(account)")}:
                 database.execute("ALTER TABLE account ADD COLUMN annual_rate_percent TEXT")
-            has_replay_position = database.execute(
-                "SELECT 1 FROM positions WHERE exchange = ? AND instrument = ? LIMIT 1",
-                (SILVER_REPLAY.exchange, SILVER_REPLAY.instrument),
-            ).fetchone() is not None
-        await run_in_threadpool(
-            contract_catalog.initialize, has_replay_position=has_replay_position,
-            repair_legacy_index_underlyings=local_greeks,
-            on_contracts_changed=subscriptions.synchronize,
-        )
+        await run_in_threadpool(contract_catalog.initialize, on_contracts_changed=subscriptions.synchronize)
         subscriptions.synchronize()
         with ExitStack() as market_shutdown:
             try:
@@ -264,11 +253,10 @@ def create_app(
 
 configured_mode = os.environ.get("DASHBOARD_QUOTE_MODE", "latest")
 futures_feed: MarketAdapter
-etf_feed: MarketAdapter
+etf_replay: MarketAdapter | None = None
 etf_live: dict[str, MarketAdapter] | None = None
 if configured_mode == "latest":
     futures_feed = SinaSnapshots()
-    etf_feed = SinaSnapshots(securities=True)
     sopt_sdk = "openctp_ctpopt.soptthostmduserapi"
     etf_live = {
         NANHUA_SOURCE: CtpReplay(NANHUA_SOURCE, "tcp://101.230.216.141:42313", sopt_sdk,
@@ -278,7 +266,7 @@ if configured_mode == "latest":
     }
 elif configured_mode == "replay":
     futures_feed = CtpReplay(FUTURES_SOURCE, "tcp://182.254.243.31:40011", "ctp")
-    etf_feed = CtpReplay(ETF_SOURCE, "tcp://trading.openctp.cn:30011", "openctp_tts.thostmduserapi", encode_symbols=True)
+    etf_replay = CtpReplay(ETF_SOURCE, "tcp://trading.openctp.cn:30011", "openctp_tts.thostmduserapi", encode_symbols=True)
 else:
     raise ValueError("DASHBOARD_QUOTE_MODE must be latest or replay")
 
@@ -290,9 +278,8 @@ app = create_app(
     ContractCatalog(
         database_path, fetch_public, metadata_fetch=fetch_public, seed_replay=configured_mode == "replay",
     ),
-    etf_market=etf_feed,
+    etf_replay=etf_replay,
     etf_live=etf_live,
     openctp_snapshots=OpenCTPSnapshots() if configured_mode == "latest" else None,
-    local_greeks=True,
     quote_mode=configured_mode,
 )

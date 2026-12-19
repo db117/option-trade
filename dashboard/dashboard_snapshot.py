@@ -1,3 +1,4 @@
+from dataclasses import asdict
 from decimal import Decimal
 from pathlib import Path
 from typing import Literal, NotRequired
@@ -6,7 +7,7 @@ from typing_extensions import TypedDict
 
 from dashboard.catalog import SILVER_REPLAY, ContractCatalog, picker_product
 from dashboard.database import connection
-from dashboard.greeks import PricingModel
+from dashboard.greeks import Greeks, PricingModel
 from dashboard.market import Quote
 from dashboard.market_routing import MarketRouter
 from dashboard.position_subscriptions import position_instruments
@@ -96,7 +97,9 @@ def amount(value: Decimal | None) -> str | None:
     return format(value.normalize(), "f") if value is not None else None
 
 
-def _quote_fields(quote: Quote | None) -> dict[str, str | float | None] | None:
+def _quote_fields(
+    quote: Quote | None, greeks: Greeks | None = None,
+) -> dict[str, str | float | None] | None:
     if quote is None:
         return None
     return {
@@ -106,24 +109,22 @@ def _quote_fields(quote: Quote | None) -> dict[str, str | float | None] | None:
         "last": quote.last,
         "bid": quote.bid,
         "ask": quote.ask,
-        "delta": quote.delta,
-        "gamma": quote.gamma,
-        "theta": quote.theta,
-        "vega": quote.vega,
+        "delta": greeks.delta if greeks else None,
+        "gamma": greeks.gamma if greeks else None,
+        "theta": greeks.theta if greeks else None,
+        "vega": greeks.vega if greeks else None,
         "close": quote.close,
-        "iv": quote.iv,
+        "iv": greeks.iv if greeks else None,
     }
 
 
 class DashboardSnapshot:
     def __init__(
-        self, database_path: Path, contract_catalog: ContractCatalog, market_router: MarketRouter, *,
-        quote_mode: str,
+        self, database_path: Path, contract_catalog: ContractCatalog, market_router: MarketRouter,
     ) -> None:
         self._database_path = database_path
         self._contract_catalog = contract_catalog
         self._market_router = market_router
-        self._quote_mode = quote_mode
 
     def build(self) -> DashboardResponse:
         with connection(self._database_path) as database:
@@ -140,12 +141,9 @@ class DashboardSnapshot:
         capital = capital_row["capital"] if capital_row else None
         rate = (capital_row["annual_rate_percent"] if capital_row else None) or "1.5"
         market_snapshot = self._market_router.snapshot(position_instruments(position) for position in positions)
-        positions_with_quotes = [
-            (position, picker_product(position), quotes)
-            for position, quotes in zip(positions, market_snapshot.positions, strict=True)
-        ]
+        primary = market_snapshot.feeds[0]
         valuation_positions = []
-        for (position, _, quotes), group in zip(positions_with_quotes, groups, strict=True):
+        for position, quotes, group in zip(positions, market_snapshot.positions, groups, strict=True):
             valuation_positions.append(PositionForValuation(
                 side=position["side"],
                 quantity=position["quantity"],
@@ -158,11 +156,12 @@ class DashboardSnapshot:
                 greeks_underlying=group,
             ))
         valuation = value_account(
-            Decimal(capital) if capital is not None else None, valuation_positions, quote_mode=self._quote_mode,
+            Decimal(capital) if capital is not None else None, valuation_positions, quote_mode=primary.mode,
             annual_rate=float(Decimal(rate) / 100),
         )
         rows: list[DashboardPosition] = []
-        for (position, product, quotes), valued in zip(positions_with_quotes, valuation.positions, strict=True):
+        for position, quotes, valued in zip(positions, market_snapshot.positions, valuation.positions, strict=True):
+            product = picker_product(position)
             rows.append({
                 "id": position["id"],
                 "exchange": position["exchange"],
@@ -181,12 +180,12 @@ class DashboardSnapshot:
                 "product_name": self._contract_catalog.product_name(position["exchange"], product),
                 # 仅未接入的市场没有报价模式，已接入但缺价时来源也可能为空。
                 "replay_supported": quotes.mode is not None,
-                "quote_source": quotes.source if valued.quote else None,
+                "quote_source": quotes.source if quotes.quote else None,
                 "underlying_source": quotes.underlying_source,
                 "greeks_quality": valued.greeks_quality,
                 "greeks_model": valued.greeks_model,
-                "quote_mode": quotes.mode or self._quote_mode,
-                "quote": _quote_fields(valued.quote),
+                "quote_mode": quotes.mode or primary.mode,
+                "quote": _quote_fields(quotes.quote, valued.greeks),
                 "underlying_quote": _quote_fields(quotes.underlying_quote),
                 "mark": amount(valued.mark),
                 "mark_source": valued.mark_source,
@@ -207,26 +206,13 @@ class DashboardSnapshot:
             for group in valuation.underlying_greeks
         ]
         return {
-            "contract": {
-                "exchange": SILVER_REPLAY.exchange,
-                "product": SILVER_REPLAY.product,
-                "instrument": SILVER_REPLAY.instrument,
-                "name": SILVER_REPLAY.name,
-                "month": SILVER_REPLAY.month,
-                "expiry": SILVER_REPLAY.expiry,
-                "underlying": SILVER_REPLAY.underlying,
-                "multiplier": SILVER_REPLAY.multiplier,
-                "option_type": SILVER_REPLAY.option_type,
-                "strike": SILVER_REPLAY.strike,
-                "listed": SILVER_REPLAY.listed,
-                "price_tick": SILVER_REPLAY.price_tick,
-            },
+            "contract": asdict(SILVER_REPLAY),
             "capital": capital,
             "annual_rate_percent": rate,
             "market": {
-                "source": market_snapshot.primary.source,
-                "mode": market_snapshot.primary.mode,
-                "status": market_snapshot.primary.status,
+                "source": primary.source,
+                "mode": primary.mode,
+                "status": primary.status,
                 "feeds": [
                     {"source": feed.source, "market": feed.market, "mode": feed.mode, "status": feed.status}
                     for feed in market_snapshot.feeds

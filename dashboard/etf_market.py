@@ -7,7 +7,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 from dashboard.catalog import CHINA
-from dashboard.market import Quote, valid_price
+from dashboard.market import Quote
 
 if TYPE_CHECKING:
     from dashboard.market_routing import MarketAdapter, PositionInstruments
@@ -45,7 +45,7 @@ class EtfSelection:
     @classmethod
     def choose(cls, positions: Sequence[PositionInstruments], now: datetime,
                closed: Mapping[str, datetime], adapters: Mapping[str, MarketAdapter],
-               local_greeks: bool, fallback: str, mode: str = "latest") -> EtfSelection:
+               fallback: str, mode: str = "latest") -> EtfSelection:
         # 按交易所和报价代码去重。行情源按配置顺序填补仍缺失的报价。
         underlyings = {(p.exchange, p.underlying) for p in positions if p.underlying}
         keys = underlyings | {(p.exchange, p.instrument) for p in positions}
@@ -59,15 +59,13 @@ class EtfSelection:
                 continue
             for key, end in list(missing.items()):
                 quote = quotes.get(key[1])
-                if end is not None or quote is None or not _has_price(quote):
-                    continue
-                if not local_greeks and key in underlyings and quote.last is None:
+                if end is not None or quote is None or quote.mid_or_last is None:
                     continue
                 if quote.received_at is not None:
                     if quote.action_day != quote.received_at.strftime("%Y%m%d"):
                         continue
                     quote = replace(quote, time=quote.received_at.strftime("%H:%M:%S"))
-                if fresh_etf_quote(quote, now):
+                if _fresh_etf_quote(quote, now):
                     live[key] = SelectedQuote(source, quote, "live")
                     del missing[key]
         return cls(tuple(adapters), MappingProxyType(live), MappingProxyType(missing), fallback, mode)
@@ -78,7 +76,7 @@ class EtfSelection:
         selected = dict(self._live)
         for key in self.requests:
             quote = snapshots.get(key)
-            if quote is not None and _has_price(quote):
+            if quote is not None and quote.mid_or_last is not None:
                 selected[key] = SelectedQuote(self._fallback, quote, self._mode)
             else:
                 selected[key] = SelectedQuote(None, None, self._mode)
@@ -97,24 +95,11 @@ class EtfSelection:
         return EtfSelectionResult(MappingProxyType(selected), sources, mode, status)
 
 
-def _has_price(quote: Quote) -> bool:
-    if quote.last is not None and valid_price(quote.last) is not None:
-        return True
-    return (quote.bid is not None and quote.ask is not None and quote.bid <= quote.ask
-            and valid_price(quote.bid) is not None and valid_price(quote.ask) is not None)
-
-
-def fresh_etf_quote(quote: Quote, now: datetime) -> bool:
-    if quote.action_day != now.strftime("%Y%m%d") or all(
-        price is None for price in (quote.last, quote.bid, quote.ask)
-    ):
+def _fresh_etf_quote(quote: Quote, now: datetime) -> bool:
+    if quote.action_day != now.strftime("%Y%m%d"):
         return False
     try:
         stamp = datetime.combine(now.date(), time.fromisoformat(quote.time), tzinfo=CHINA)
     except ValueError:
         return False
     return -timedelta(seconds=1) <= now - stamp <= timedelta(seconds=30)
-
-
-def with_external_greeks(quote: Quote, greeks: Quote) -> Quote:
-    return replace(quote, delta=greeks.delta, gamma=greeks.gamma, theta=greeks.theta, vega=greeks.vega)

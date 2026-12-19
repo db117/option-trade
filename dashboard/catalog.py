@@ -213,7 +213,6 @@ class ContractCatalog:
         self._fetch = fetch
         self._metadata_fetch = metadata_fetch
         self._seed_replay = seed_replay
-        self._repair_legacy_index_underlyings = False
         self._on_contracts_changed: Callable[[], None] | None = None
         self._metadata_lock = Lock()
         self._metadata: dict[str, list[dict[str, Any]]] = {}
@@ -222,12 +221,8 @@ class ContractCatalog:
         self._retry_at: dict[str, float] = {}
         self._worker: ThreadPoolExecutor
 
-    def initialize(
-        self, *, has_replay_position: bool = False, repair_legacy_index_underlyings: bool = False,
-        on_contracts_changed: Callable[[], None] | None = None,
-    ) -> None:
+    def initialize(self, *, on_contracts_changed: Callable[[], None] | None = None) -> None:
         # 初始化本地目录。整所合约同步由实际查询触发。
-        self._repair_legacy_index_underlyings = repair_legacy_index_underlyings
         self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="openctp-catalog")
         self._jobs.clear()
         self._retry_at.clear()
@@ -298,20 +293,24 @@ class ContractCatalog:
                 CREATE INDEX IF NOT EXISTS contracts_imported_by_exchange
                 ON contracts(exchange) WHERE catalog_imported = 1
             """)
+            # 目录也可独立初始化，此时还没有持仓表。
+            has_positions_table = database.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'positions'"
+            ).fetchone() is not None
             if self._seed_replay:
                 database.execute(_INSERT_CONTRACT + """
                     ON CONFLICT(exchange, instrument) DO UPDATE SET listed = 1
                     WHERE contracts.catalog_imported = 0
                 """, {**asdict(SILVER_REPLAY), "catalog_imported": 0})
             else:
+                replay_key = SILVER_REPLAY.exchange, SILVER_REPLAY.instrument
                 database.execute("""
-                                 UPDATE contracts
-                                 SET listed = 0
-                                 WHERE exchange = ?
-                                   AND instrument = ?
-                                   AND catalog_imported = 0
-                                 """, (SILVER_REPLAY.exchange, SILVER_REPLAY.instrument))
-                if has_replay_position:
+                    UPDATE contracts SET listed = 0
+                    WHERE exchange = ? AND instrument = ? AND catalog_imported = 0
+                """, replay_key)
+                if has_positions_table and database.execute(
+                    "SELECT 1 FROM positions WHERE exchange = ? AND instrument = ? LIMIT 1", replay_key,
+                ).fetchone():
                     database.execute(_INSERT_CONTRACT + " ON CONFLICT(exchange, instrument) DO NOTHING", {
                         **asdict(SILVER_REPLAY), "listed": 0, "catalog_imported": 0,
                     })
@@ -323,7 +322,7 @@ class ContractCatalog:
             ))
 
         self.sync_metadata()
-        if self._repair_legacy_index_underlyings:
+        if has_positions_table:
             self._repair_index_underlyings()
         self._on_contracts_changed = on_contracts_changed
 
@@ -694,8 +693,7 @@ class ContractCatalog:
         if (contract is None or not contract.listed
                 or (contract.expiry and contract.expiry < datetime.now(CHINA).date().isoformat())):
             raise InvalidContractSelection("合约不存在或已停止交易")
-        if (self._repair_legacy_index_underlyings and contract.exchange == "CFFEX" and contract.option_type
-                and not contract.underlying.isdecimal()):
+        if contract.exchange == "CFFEX" and contract.option_type and not contract.underlying.isdecimal():
             self._repair_index_underlyings(contract.product)
             repaired, _ = self._find(exchange, instrument)
             if repaired is not None:

@@ -23,13 +23,16 @@ class Quote:
     last: float | None
     bid: float | None
     ask: float | None
-    delta: float | None = None
-    gamma: float | None = None
-    theta: float | None = None
-    vega: float | None = None
     close: float | None = None
-    iv: float | None = None
     received_at: datetime | None = None
+
+    @property
+    def mid_or_last(self) -> float | None:
+        # ETF 选源和本地定价共用同一口径，优先取有效中间价，再取最近成交价。
+        bid, ask = self.bid, self.ask
+        if bid is not None and ask is not None and valid_price(bid) and valid_price(ask) and bid <= ask:
+            return bid / 2 + ask / 2
+        return valid_price(self.last) if self.last is not None else None
 
 
 def valid_price(value: float) -> float | None:

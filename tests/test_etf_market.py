@@ -28,7 +28,7 @@ class EtfMarketTest(unittest.TestCase):
             feed.subscribe(set(feed.quotes))
         selection = EtfSelection.choose(
             [second, OPTION, SPOT, OPTION], NOW, {}, {NANHUA_SOURCE: primary, FOUNDER_SOURCE: backup},
-            True, "OpenCTP",
+            "OpenCTP",
         )
         key = ("SSE", second.instrument)
         self.assertEqual(selection.requests, {key: None})
@@ -47,7 +47,7 @@ class EtfMarketTest(unittest.TestCase):
             result.quotes[key] = result.quotes[KEY]
 
     def test_coverage_is_independent_of_other_markets_and_greeks(self):
-        selection = EtfSelection.choose([OPTION], NOW, {}, {}, True, "OpenCTP")
+        selection = EtfSelection.choose([OPTION], NOW, {}, {}, "OpenCTP")
         other = ("SHFE", "ag2701")
         for quotes, pending, expected in [
             ({other: TICK}, {KEY}, "connecting"),
@@ -60,7 +60,7 @@ class EtfMarketTest(unittest.TestCase):
                 result = selection.resolve(quotes, frozenset(pending))
                 self.assertEqual(result.status, expected)
                 self.assertEqual(result.sources, ("OpenCTP",) if expected in {"partial", "connected"} else ())
-        empty = EtfSelection.choose([], NOW, {}, {}, True, "OpenCTP").resolve({})
+        empty = EtfSelection.choose([], NOW, {}, {}, "OpenCTP").resolve({})
         self.assertEqual((empty.status, empty.sources), ("idle", ()))
 
     def test_first_fetch_is_per_code_and_retry_is_not_first_fetch(self):
@@ -97,7 +97,7 @@ class EtfMarketTest(unittest.TestCase):
                 return self.batch
 
         cache = Snapshots()
-        router = MarketRouter(Replay(), etf=Replay(), mode="latest", openctp_snapshots=cache, local_greeks=True)
+        router = MarketRouter(Replay(), mode="latest", openctp_snapshots=cache)
         with patch("dashboard.market_routing.datetime", wraps=datetime) as clock:
             clock.now.return_value = NOW
             state = router.snapshot([OPTION])

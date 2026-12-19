@@ -1,43 +1,30 @@
 import logging
-import math
 import re
 import sys
 from collections.abc import Callable, Mapping, Sequence, Set
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime
 from threading import Condition, Lock, Thread
 from time import monotonic
-from typing_extensions import TypedDict
 from urllib.parse import quote
 from urllib.request import Request, urlopen
-from zoneinfo import ZoneInfo
 
-from dashboard.catalog import CatalogUnavailable, PublicFetcher, fetch_public
+from dashboard.catalog import CHINA, CatalogUnavailable, PublicFetcher, fetch_public
 from dashboard.market import Quote, valid_price
 
 logger = logging.getLogger(__name__)
-CHINA = ZoneInfo("Asia/Shanghai")
 QUOTE_LINE = re.compile(r'var hq_str_([A-Za-z0-9_]+)="([^"]*)";')
 FUTURES_SYMBOL = re.compile(r"([A-Za-z]+)([0-9]{3,4})(?:-?([CPcp])-?([0-9]+))?")
 
 
-class SinaGreeks(TypedDict, total=False):
-    delta: float | None
-    gamma: float | None
-    theta: float | None
-    vega: float | None
-
-
-def sina_symbol(code: str, securities: bool) -> str | None:
-    # 把交易所合约代码转为新浪查询代码，未识别的格式返回 None。
-    if re.fullmatch(r"[0-9]{8}", code) and securities:
-        return f"CON_OP_{code}"
+def sina_symbol(code: str) -> str | None:
+    # 新浪只查询期货、期货期权和股指。
     if re.fullmatch(r"[0-9]{6}", code):
         prefix = "sz" if code.startswith(("15", "159", "399")) else "sh"
         return prefix + code
     match = FUTURES_SYMBOL.fullmatch(code)
-    if not match or securities:
+    if not match:
         return None
     product, month, side, strike = match.groups()
     if len(month) == 3:
@@ -63,15 +50,11 @@ def price(raw: str) -> float | None:
 def parse_quote(symbol: str, fields: Sequence[str]) -> Quote | None:
     # 新浪的证券、期权、金融期货和商品期货各有自己的字段顺序。
     # 校验报价日期、时间和价格后生成统一报价。至少需要成交价或一侧盘口有效。
-    is_option = symbol.startswith(("CON_OP_", "P_OP_"))
     try:
-        if is_option:
+        if symbol.startswith("P_OP_"):
             stamp = datetime.fromisoformat(fields[32])
             day, time = stamp.strftime("%Y%m%d"), stamp.strftime("%H:%M:%S")
             last, bid, ask = map(price, (fields[2], fields[1], fields[3]))
-            # 新浪部分股票期权快照只提供日期，并把时间填成零点。
-            if symbol.startswith("CON_OP_") and time == "00:00:00":
-                time = ""
         elif symbol.startswith(("sh", "sz")):
             day, time = fields[30].replace("-", ""), fields[31]
             last, bid, ask = map(price, (fields[3], fields[6], fields[7]))
@@ -89,43 +72,13 @@ def parse_quote(symbol: str, fields: Sequence[str]) -> Quote | None:
         return None
     if last is None and bid is None and ask is None:
         return None
-    trading_day = day if symbol.startswith(("CON_OP_", "sh", "sz")) else ""
+    trading_day = day if symbol.startswith(("sh", "sz")) else ""
     return Quote(day, trading_day, time, last, bid, ask)
 
 
-def finite_number(raw: str) -> float | None:
-    # 解析允许为零或负数的 Greeks 数值，并滤除无效文本和非有限值。
-    try:
-        value = float(raw)
-    except ValueError:
-        return None
-    return value if math.isfinite(value) else None
-
-
-def sina_etf_greeks(fields: Sequence[str]) -> SinaGreeks:
-    # 同一合约的 Greeks 和行情独立更新，成交价可以不同。
-    try:
-        volatility = price(fields[9])
-        greeks_last = price(fields[14])
-    except IndexError:
-        return {}
-    if greeks_last is None or volatility is None:
-        return {}
-    delta, gamma, theta, vega = map(finite_number, fields[5:9])
-    return {
-        "delta": delta if delta is not None and -1 <= delta <= 1 else None,
-        "gamma": gamma,
-        "theta": theta,
-        "vega": vega,
-    }
-
-
 def fetch_sina(symbols: Sequence[str]) -> dict[str, Quote]:
-    # 向新浪批量请求报价和 ETF 期权 Greeks，返回按新浪代码索引的统一报价。
-    greeks = {symbol: "CON_SO_" + symbol.removeprefix("CON_OP_")
-              for symbol in symbols if symbol.startswith("CON_OP_")}
     request = Request(
-        "https://hq.sinajs.cn/list=" + quote(",".join([*symbols, *greeks.values()]), safe=",_"),
+        "https://hq.sinajs.cn/list=" + quote(",".join(symbols), safe=",_"),
         headers={"Referer": "https://finance.sina.com.cn/", "Cache-Control": "no-cache"},
     )
     with urlopen(request, timeout=5) as response:
@@ -137,8 +90,6 @@ def fetch_sina(symbols: Sequence[str]) -> dict[str, Quote]:
     for symbol in symbols:
         parsed = parse_quote(symbol, records.get(symbol, []))
         if parsed is not None:
-            if symbol in greeks:
-                parsed = replace(parsed, **sina_etf_greeks(records.get(greeks[symbol], [])))
             quotes[symbol] = parsed
     return quotes
 
@@ -152,11 +103,9 @@ def at_least_as_recent(incoming: Quote, previous: Quote) -> bool:
 
 class SinaSnapshots:
     def __init__(
-        self, *, securities: bool = False,
+        self, *,
         fetch: Callable[[Sequence[str]], Mapping[str, Quote]] = fetch_sina, interval: float = 5,
     ) -> None:
-        # 设置证券或期货快照模式、抓取函数和轮询间隔，准备后台线程。
-        self._securities = securities
         self._fetch = fetch
         self._interval = interval
         self._changed = Condition()
@@ -200,7 +149,7 @@ class SinaSnapshots:
                 if self._closed:
                     return
                 requested = self._codes.copy()
-            symbols = {code: sina_symbol(code, self._securities) for code in requested}
+            symbols = {code: sina_symbol(code) for code in requested}
             provider_symbols = sorted({symbol for symbol in symbols.values() if symbol})
             quotes: dict[str, Quote] = {}
             failed = False

@@ -1,11 +1,11 @@
 from collections.abc import Iterable, Sequence
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Literal
 
 from dashboard.catalog import CHINA, GreeksUnderlying
-from dashboard.greeks import PRICING_MODELS, PricingModel
+from dashboard.greeks import PRICING_MODELS, Greeks, PricingModel
 from dashboard.market import Quote
 from dashboard.market_routing import PositionQuotes
 
@@ -44,7 +44,7 @@ class PositionValuation:
     mark: Decimal | None
     mark_source: Literal["mid", "last"] | None
     pnl: Decimal | None
-    quote: Quote | None
+    greeks: Greeks | None
     greeks_model: PricingModel | None
     greeks_quality: str | None
 
@@ -74,23 +74,11 @@ class AccountValuation:
     unidentified_count: int
 
 
-@dataclass(frozen=True)
-class _LocalGreeks:
-    quote: Quote
-    underlying_price: float
-    model: PricingModel
-    quality: str
-
-
-def _calculate_greeks(
-    position: PositionForValuation, annual_rate: float,
-) -> _LocalGreeks | None:
-    quote = position.quotes.quote
+def _calculate_greeks(position: PositionForValuation, annual_rate: float) -> Greeks | None:
     pricing = position.quotes.greeks_inputs
     model = position.quotes.pricing_model
     close_time = position.quotes.close_time
-    if (quote is None or pricing is None or model is None or close_time is None
-            or not position.strike or not position.expiry):
+    if pricing is None or model is None or close_time is None or not position.strike or not position.expiry:
         return None
 
     # 期限按实际自然日除以 365，定价终点采用到期日收盘时刻。
@@ -99,13 +87,10 @@ def _calculate_greeks(
     years = (expiration - at).total_seconds() / (365 * 86400)
     if years <= 0:
         return None
-    calculated = PRICING_MODELS[model](
+    return PRICING_MODELS[model](
         pricing.underlying_price, position.strike, years, annual_rate,
         pricing.option_price, position.option_type,
     )
-    if calculated is None:
-        return None
-    return _LocalGreeks(replace(quote, **asdict(calculated)), pricing.underlying_price, model, pricing.quality)
 
 
 def _sum_position_greeks(
@@ -115,11 +100,11 @@ def _sum_position_greeks(
         "delta": [], "gamma": [], "theta": [], "vega": [], "strike_delta": [],
     }
     for position, valued in positions:
-        quote = valued.quote
-        if quote is None:
+        greeks = valued.greeks
+        if greeks is None:
             continue
-        if quote.delta is not None:
-            delta = Decimal(str(quote.delta)) * position.signed_quantity
+        if greeks.delta is not None:
+            delta = Decimal(str(greeks.delta)) * position.signed_quantity
             values["delta"].append(delta)
             if position.strike is not None:
                 values["strike_delta"].append(Decimal(str(position.strike)) * delta * position.multiplier)
@@ -128,7 +113,7 @@ def _sum_position_greeks(
             ("theta", position.signed_units),
             ("vega", position.signed_units),
         ):
-            greek = getattr(quote, field)
+            greek = getattr(greeks, field)
             if greek is not None:
                 values[field].append(Decimal(str(greek)) * scale)
     return {
@@ -149,22 +134,16 @@ def _mark(quote: Quote | None, quote_mode: str) -> tuple[Decimal | None, Literal
 
 
 def _gross_position_exposure(
-    position: PositionForValuation, mark: Decimal | None, quote: Quote | None, underlying_mark: float | None,
+    position: PositionForValuation, mark: Decimal | None, greeks: Greeks | None,
 ) -> Decimal | None:
-    # 计算单笔持仓敞口的绝对值。期权需要同一报价日的 Delta 和标的价格。
     units = abs(position.signed_units)
     if not position.option_type:
         return abs(mark * units) if mark is not None else None
-    if quote is None or quote.delta is None:
+    # 期权敞口沿用计算 Delta 的标的价，多空仓位不抵消。
+    pricing = position.quotes.greeks_inputs
+    if greeks is None or greeks.delta is None or pricing is None:
         return None
-    # 优先沿用本地模型计算 Delta 时的标的价。仅有外部 Delta 时，核对报价自然日后使用标的最近价。
-    if underlying_mark is None:
-        underlying = position.quotes.underlying_quote
-        if underlying is None or underlying.last is None or quote.action_day != underlying.action_day:
-            return None
-        underlying_mark = underlying.last
-    # 总敞口按持仓取绝对值后汇总，多空仓位不抵消。
-    return abs(Decimal(str(quote.delta)) * Decimal(str(underlying_mark)) * units)
+    return abs(Decimal(str(greeks.delta)) * Decimal(str(pricing.underlying_price)) * units)
 
 
 def value_account(
@@ -179,9 +158,9 @@ def value_account(
     groups: dict[tuple[str, str], tuple[str, list[tuple[PositionForValuation, PositionValuation]]]] = {}
     unidentified_count = 0
     for position in positions:
-        local_greeks = _calculate_greeks(position, annual_rate)
-        quote = local_greeks.quote if local_greeks is not None else position.quotes.quote
-        mark, mark_source = _mark(quote, quote_mode)
+        greeks = _calculate_greeks(position, annual_rate)
+        pricing = position.quotes.greeks_inputs
+        mark, mark_source = _mark(position.quotes.quote, quote_mode)
         # 模型和报价使用合约标的单位，手数乘合约乘数后才得到持仓对应的实际单位数。
         units = position.signed_units
         pnl = None
@@ -193,14 +172,13 @@ def value_account(
             mark=mark,
             mark_source=mark_source,
             pnl=pnl,
-            quote=quote,
-            greeks_model=local_greeks.model if local_greeks is not None else None,
-            greeks_quality=local_greeks.quality if local_greeks is not None else None,
+            greeks=greeks,
+            greeks_model=position.quotes.pricing_model if greeks else None,
+            greeks_quality=pricing.quality if greeks and pricing else None,
         )
         valued_positions.append(valued)
 
-        underlying_mark = local_greeks.underlying_price if local_greeks is not None else None
-        exposure = _gross_position_exposure(position, mark, quote, underlying_mark)
+        exposure = _gross_position_exposure(position, mark, greeks)
         if exposure is not None:
             exposures.append(exposure)
         if position.option_type:

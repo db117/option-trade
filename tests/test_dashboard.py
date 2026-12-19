@@ -7,15 +7,16 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
 from time import time
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
 from dashboard.app import create_app
 from dashboard.catalog import WEEK, CatalogUnavailable, Contract, ContractCatalog
 from dashboard.database import connection
+from dashboard.greeks import FUTURES_MODEL, PRICING_MODELS, Greeks
 from dashboard.market import Quote
 from dashboard.market_routing import FOUNDER_SOURCE, NANHUA_SOURCE, MarketRouter, PositionInstruments
-from dashboard.snapshots import OpenCTPSnapshots, fetch_sina
+from dashboard.snapshots import OpenCTPSnapshots, SnapshotBatch, fetch_sina, sina_symbol
 
 
 class Replay:
@@ -44,49 +45,44 @@ class Replay:
         return "connected", {code: self.quotes[code] for code in self.instruments if code in self.quotes}
 
 
-class EtfRoutingTest(unittest.TestCase):
-    def test_etf_displays_sina_greeks_when_last_trade_prices_differ(self):
-        option = "10012911"
-        underlying = "510500"
-        symbol = f"CON_OP_{option}"
+def fixed_futures_greeks(futures, strike, years, rate, option_price, kind):
+    # 固定单腿结果，独立验证多空汇总和部分指标缺值。
+    if kind == "1":
+        return Greeks(0.2, 0.5, 0.02, -2, 0.1)
+    return Greeks(0.2, -0.25, 0.02, None, 0.3)
+
+
+class MarketRoutingTest(unittest.TestCase):
+    def test_sina_fetches_futures_option_and_index_quotes(self):
+        option = sina_symbol("IO2612-C-4000")
+        index = sina_symbol("000300")
+        self.assertEqual((option, index), ("P_OP_io2612C4000", "sh000300"))
+        self.assertIsNone(sina_symbol("10011428"))
         fields = [""] * 33
-        fields[1:4] = ["0.4571", "0.458", "0.4604"]
+        fields[1:4] = ["99", "100", "101"]
         fields[32] = "2026-11-30 14:41:18"
-        payload = (
-            f'var hq_str_{symbol}="{",".join(fields)}";\n'
-            f'var hq_str_CON_SO_{option}="500ETF沽1月6750,,,,2102,-0.5175,0.47,-0.911,1.051,'
-            '0.3881,0.6333,0.4440,510500P2701M06750,6.7500,0.4585,0.3885,M";'
-        )
-        with patch("dashboard.snapshots.urlopen", return_value=BytesIO(payload.encode("gb18030"))):
-            snapshot = fetch_sina([symbol])[symbol]
+        spot = [""] * 32
+        spot[3] = "4050"
+        spot[30:32] = ["2026-11-30", "14:41:19"]
+        payload = f'var hq_str_{option}="{",".join(fields)}";\nvar hq_str_{index}="{",".join(spot)}";'
+        with patch("dashboard.snapshots.urlopen", return_value=BytesIO(payload.encode())):
+            quotes = fetch_sina([option, index])
+        self.assertEqual(quotes[option], Quote("20261130", "", "14:41:18", 100, 99, 101))
+        self.assertEqual(quotes[index], Quote("20261130", "20261130", "14:41:19", 4050, None, None))
 
-        live = Quote("20261130", "20261130", "14:41:22", 0.4492, 0.4499, 0.4523)
-        spot = replace(live, last=6.617, bid=6.615, ask=6.617)
-        sina = Replay({option: snapshot, underlying: spot})
-        nanhua = Replay({option: live, underlying: spot})
-        router = MarketRouter(Replay(), etf=sina, mode="latest", etf_live={NANHUA_SOURCE: nanhua})
-        positions = [PositionInstruments("SSE", option, underlying)]
-        router.replace_subscriptions(positions)
-        with patch("dashboard.market_routing.datetime", wraps=datetime) as clock:
-            clock.now.return_value = datetime(2026, 11, 30, 14, 41, 24, tzinfo=ZoneInfo("Asia/Shanghai"))
-            routed = router.snapshot(positions).positions[0]
-            self.assertEqual(routed.source, NANHUA_SOURCE)
-            self.assertEqual(routed.quote, replace(live, delta=-0.5175, gamma=0.47, theta=-0.911, vega=1.051))
-
-            for stale in (replace(snapshot, time="14:40:00"), replace(snapshot, action_day="20261127")):
-                sina.quotes[option] = stale
-                self.assertEqual(router.snapshot(positions).positions[0].quote, live)
-
-    def test_etf_prefers_fresh_primary_then_backup_and_uses_sina_after_close(self):
+    def test_etf_prefers_fresh_primary_then_backup_and_uses_openctp_after_close(self):
         option = "10011428"
         underlying = "510050"
         quote = Quote("20261130", "20261130", "10:00:00", 0.05, 0.049, 0.051)
         spot = Quote("20261130", "20261130", "10:00:00", 2.96, 2.95, 2.97)
-        sina = Replay({option: replace(quote, delta=0.55), underlying: spot})
+        snapshots = Mock()
+        close = replace(quote, last=0.04, time="15:00:00")
+        snapshots.get.return_value = SnapshotBatch("connected", {("SSE", option): close, ("SSE", underlying): spot})
         nanhua = Replay({option: quote, underlying: spot})
         founder = Replay({option: replace(quote, bid=0.048), underlying: spot})
         router = MarketRouter(
-            Replay(), etf=sina, mode="latest", etf_live={NANHUA_SOURCE: nanhua, FOUNDER_SOURCE: founder},
+            Replay(), mode="latest", openctp_snapshots=snapshots,
+            etf_live={NANHUA_SOURCE: nanhua, FOUNDER_SOURCE: founder},
         )
         positions = [PositionInstruments("SSE", option, underlying)]
         router.replace_subscriptions(positions)
@@ -97,7 +93,8 @@ class EtfRoutingTest(unittest.TestCase):
             clock.now.return_value = datetime(2026, 11, 30, 10, 0, 3, tzinfo=ZoneInfo("Asia/Shanghai"))
             state = router.snapshot(positions)
             self.assertEqual((state.feeds[1].source, state.feeds[1].mode), (NANHUA_SOURCE, "live"))
-            self.assertEqual(state.positions[0].quote.delta, 0.55)
+            self.assertEqual(state.positions[0].quote, quote)
+            snapshots.get.assert_not_called()
 
             nanhua.quotes[option] = replace(quote, time="09:59:32")
             state = router.snapshot(positions)
@@ -110,13 +107,13 @@ class EtfRoutingTest(unittest.TestCase):
             self.assertEqual(router.snapshot(positions).positions[0].source, NANHUA_SOURCE)
 
             clock.now.return_value = datetime(2026, 11, 30, 10, 1, tzinfo=ZoneInfo("Asia/Shanghai"))
-            self.assertEqual(router.snapshot(positions).positions[0].source, "新浪财经")
+            self.assertEqual(router.snapshot(positions).positions[0].source, "OpenCTP")
 
             clock.now.return_value = datetime(2026, 11, 30, 15, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
             nanhua.quotes[option] = replace(quote, time="14:59:59")
             state = router.snapshot(positions)
-            self.assertEqual((state.feeds[1].source, state.feeds[1].mode), ("新浪财经", "latest"))
-            self.assertEqual((state.positions[0].source, state.positions[0].quote), ("新浪财经", sina.quotes[option]))
+            self.assertEqual((state.feeds[1].source, state.feeds[1].mode), ("OpenCTP", "latest"))
+            self.assertEqual((state.positions[0].source, state.positions[0].quote), ("OpenCTP", close))
 
 
 class DashboardTest(unittest.TestCase):
@@ -130,7 +127,7 @@ class DashboardTest(unittest.TestCase):
         with TemporaryDirectory() as directory:
             database = Path(directory) / "account.sqlite3"
             catalog = ContractCatalog(database, lambda *_: [])
-            app = create_app(database, Replay(), catalog=catalog, etf_market=etf_market)
+            app = create_app(database, Replay(), catalog=catalog, etf_replay=etf_market)
             with TestClient(app) as client:
                 feed = client.get("/api/dashboard").json()["market"]["feeds"][1]
                 self.assertEqual((feed["source"], feed["status"]), ("", "idle"))
@@ -179,10 +176,11 @@ class DashboardTest(unittest.TestCase):
                 self.assertNotEqual(second_url, first_url)
                 self.assertEqual(client.get(second_url).text, "export const version = 2;")
 
+    @patch.dict(PRICING_MODELS, {FUTURES_MODEL: fixed_futures_greeks})
     def test_total_leverage_sums_absolute_delta_exposure_and_uses_estimated_equity(self):
         # 验证同一合约的多空敞口取绝对值后相加，并以估算账户权益为分母。
         quotes = {
-            "ag2701C9700": Quote("20261127", "20261127", "15:00:00", 105, 104, 106, delta=0.5),
+            "ag2701C9700": Quote("20261127", "20261127", "15:00:00", 105, 104, 106),
             "ag2701": Quote("20261127", "20261127", "15:00:00", 11000, 10999, 11001),
         }
         with TemporaryDirectory() as directory:
@@ -202,11 +200,14 @@ class DashboardTest(unittest.TestCase):
                     self.assertEqual(summary["estimated_equity"], "100000")
                     self.assertEqual(summary["gross_leverage"], "2.475")
 
+    @patch.dict(PRICING_MODELS, {FUTURES_MODEL: fixed_futures_greeks})
     def test_commodity_greeks_net_across_underlying_months_with_per_metric_coverage(self):
-        quote = Quote("20261127", "20261127", "15:00:00", 105, 104, 106, delta=0.5, gamma=0.02, theta=-2, vega=0.1)
+        quote = Quote("20261127", "20261127", "15:00:00", 105, 104, 106)
         market = Replay({
             "ag2701C9700": quote,
-            "ag2702P9800": replace(quote, delta=-0.25, theta=None, vega=0.3),
+            "ag2701": quote,
+            "ag2702P9800": quote,
+            "ag2702": quote,
             "ag2703C9800": quote,
             "AG2702": quote,
         })
@@ -266,7 +267,7 @@ class DashboardTest(unittest.TestCase):
                 with connection(database) as stored:
                     stored.execute("UPDATE contracts SET strike = NULL WHERE instrument = ?", (position["instrument"],))
                 group, = client.get("/api/dashboard").json()["underlying_greeks"]["groups"]
-                self.assertEqual(group["metrics"]["delta"], {"value": "1", "covered_count": 1})
+                self.assertEqual(group["metrics"]["delta"], {"value": None, "covered_count": 0})
                 self.assertEqual(group["metrics"]["strike_delta"], {"value": None, "covered_count": 0})
 
     def test_legacy_replay_position_without_catalog_remains_in_latest_dashboard(self):
@@ -318,6 +319,7 @@ class DashboardTest(unittest.TestCase):
                 self.assertEqual(holding["mark"], "1077")
                 self.assertEqual(holding["pnl"], "1155")
 
+    @patch.dict(PRICING_MODELS, {FUTURES_MODEL: fixed_futures_greeks})
     def test_partial_replay_valuation_tracks_pnl_and_exposure_coverage_separately(self):
         # 验证回放部分缺价时，浮盈和敞口的覆盖情况可以不同。
         def fetch(endpoint, params):
@@ -330,7 +332,7 @@ class DashboardTest(unittest.TestCase):
             }]
 
         quotes = {
-            "ag2701C9700": Quote("20261127", "20261127", "15:00:00", 107, None, 108, delta=0.5),
+            "ag2701C9700": Quote("20261127", "20261127", "15:00:00", 107, None, 108),
             "ag2701": Quote("20261127", "20261127", "15:00:00", 11000, 10999, 11001),
         }
         with TemporaryDirectory() as directory:
@@ -445,14 +447,13 @@ class DashboardTest(unittest.TestCase):
         etf_quotes = {
             "10011428": Quote(
                 "20261127", "20261127", "10:42:00", 0.025, 0.024, 0.026,
-                delta=0.5, gamma=1.2, theta=-0.05, vega=0.18,
             ),
             "510050": Quote("20261127", "20261127", "10:42:00", 2.95, 2.949, 2.951),
         }
         with TemporaryDirectory() as directory:
             database = Path(directory) / "account.sqlite3"
             with TestClient(create_app(
-                database, Replay(), catalog=ContractCatalog(database, fetch), etf_market=Replay(etf_quotes),
+                database, Replay(), catalog=ContractCatalog(database, fetch), etf_replay=Replay(etf_quotes),
             )) as client:
                 self.assertIn("SSE", [item["code"] for item in client.get("/api/contracts/exchanges").json()])
                 products = client.get("/api/contracts/products?exchange=SSE").json()
@@ -488,16 +489,15 @@ class DashboardTest(unittest.TestCase):
                     self.assertIsNone(snapshot["summary"]["gross_leverage"])
 
             with TestClient(create_app(
-                database, Replay(), catalog=ContractCatalog(database, unavailable), etf_market=Replay(etf_quotes),
+                database, Replay(), catalog=ContractCatalog(database, unavailable), etf_replay=Replay(etf_quotes),
             )) as client:
                 self.assertEqual(attempted, [])
                 restored = client.get("/api/dashboard").json()["positions"][0]
                 self.assertEqual((restored["product"], restored["month"]), ("510050", "2026-12"))
                 self.assertEqual(restored["underlying_quote"]["last"], 2.95)
-                self.assertEqual(
-                    {key: restored["quote"][key] for key in ("delta", "gamma", "theta", "vega")},
-                    {"delta": 0.5, "gamma": 1.2, "theta": -0.05, "vega": 0.18},
-                )
+                self.assertEqual(restored["greeks_quality"], "replay")
+                self.assertGreater(restored["quote"]["iv"], 0)
+                self.assertEqual(restored["quote"], snapshot["positions"][0]["quote"])
                 self.assertEqual(restored["strike"], 2.95)
                 self.assertEqual(restored["mark"], "0.025")
                 self.assertEqual(restored["pnl"], "50")
@@ -761,7 +761,7 @@ class DashboardTest(unittest.TestCase):
                      "UpdateTime": "15:00:00", "LastPrice": 0, "ClosePrice": 0.03, "SettlementPrice": 0.02}]
 
         snapshots = OpenCTPSnapshots(fetch)
-        router = MarketRouter(Replay(), etf=Replay({"10011428": option}), etf_live={NANHUA_SOURCE: etf},
+        router = MarketRouter(Replay(), etf_live={NANHUA_SOURCE: etf},
                               mode="latest", openctp_snapshots=snapshots)
         positions = [PositionInstruments("SSE", "10011428", "510050")]
         router.replace_subscriptions(positions)

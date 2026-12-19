@@ -315,8 +315,7 @@
                             }}</small></td>
                   <td :class="pnlClass(position.pnl)"><b>{{ money(position.pnl) }}</b></td>
                     <td>
-                        <template
-                                v-if="position.option_type && greekFields.some(field => position.quote?.[field.key] != null)">
+                        <template v-if="position.greeks_model">
                             <dl class="greeks">
                                 <div v-if="position.quote.iv != null">
                                     <dt>IV</dt>
@@ -327,14 +326,13 @@
                                     <dd>{{ quoteNumber(position.quote[field.key]) }}</dd>
                                 </div>
                             </dl>
-                            <small v-if="position.greeks_model">
+                            <small>
                               <template v-if="position.greeks_quality === 'estimated'">
                                 快照 {{ displayDay((position.quote_source === 'OpenCTP' ? position.quote : position.underlying_quote)?.trading_day) }} ·
                               </template>
                               {{ {live: '实时', snapshot: '快照', estimated: '估算', replay: '回放'}[position.greeks_quality] }}
                               · {{ position.greeks_model }} · 年化 {{ state.annual_rate_percent }}%
                             </small>
-                            <small v-else-if="position.quote_mode === 'live' || position.quote_source === 'OpenCTP'">新浪财经快照</small>
                         </template>
                         <span v-else>{{ position.option_type ? '暂无数据' : '—' }}</span>
                     </td>

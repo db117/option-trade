@@ -6,7 +6,7 @@ from math import erfc, exp, isfinite, log, pi, sqrt
 from typing import Final, Literal
 
 from dashboard.catalog import CHINA
-from dashboard.market import Quote, valid_price
+from dashboard.market import Quote
 
 PricingModel = Literal["Black-Scholes", "美式二叉树估算"]
 SPOT_MODEL: Final = "Black-Scholes"
@@ -189,14 +189,6 @@ PRICING_MODELS: dict[PricingModel, Callable[[float, float, float, float, float, 
 }
 
 
-def _price(quote: Quote) -> float | None:
-    # 盘口两侧均有效且未倒挂时用中间价。盘口不完整时用该条行情的最近成交价。
-    bid, ask = quote.bid, quote.ask
-    if bid is not None and ask is not None and valid_price(bid) and valid_price(ask) and bid <= ask:
-        return bid / 2 + ask / 2
-    return valid_price(quote.last) if quote.last is not None else None
-
-
 def _quote_datetime(quote: Quote) -> datetime:
     # 夜盘的自然日可能早于交易日，报价时刻按自然日拼接。
     return datetime.combine(datetime.strptime(quote.action_day, "%Y%m%d").date(),
@@ -206,11 +198,9 @@ def _quote_datetime(quote: Quote) -> datetime:
 def pricing_inputs(
     quote: Quote | None,
     underlying: Quote | None,
-    mode: str,
+    mode: Literal["snapshot", "live", "replay"],
     now: datetime,
     *,
-    same_live_session: bool,
-    closing_snapshot: bool,
     allow_midnight: bool = False,
     close_time: time | None = None,
 ) -> PricingInputs | None:
@@ -218,7 +208,7 @@ def pricing_inputs(
     # 先核对交易日，再按收盘或推送模式检查价格和时刻，避免混用跨日数据。
     if quote is None or underlying is None or not quote.trading_day or quote.trading_day != underlying.trading_day:
         return None
-    if closing_snapshot:
+    if mode == "snapshot":
         if close_time is None:
             return None
         try:
@@ -230,8 +220,6 @@ def pricing_inputs(
         if at <= now and quote.close is not None and underlying.close is not None:
             return PricingInputs(at, quote.close, underlying.close)
         return None
-    if not (same_live_session or mode == "replay"):
-        return None
     try:
         option_at, spot_at = _quote_datetime(quote), _quote_datetime(underlying)
     except ValueError:
@@ -240,13 +228,13 @@ def pricing_inputs(
     if ((not allow_midnight and time.min in (option_at.time(), spot_at.time()))
             or abs(option_at - spot_at) > timedelta(seconds=30)):
         return None
-    option_price, spot = _price(quote), _price(underlying)
+    option_price, spot = quote.mid_or_last, underlying.mid_or_last
     if option_price is None or spot is None:
         return None
     at = max(option_at, spot_at)
-    if same_live_session:
+    if mode == "live":
         at = min(at, now)
-    return PricingInputs(at, option_price, spot, "live" if same_live_session else "replay")
+    return PricingInputs(at, option_price, spot, mode)
 
 
 def etf_pricing_inputs(
@@ -257,16 +245,15 @@ def etf_pricing_inputs(
     if option is None or spot is None:
         return None
     if option_live and spot_live:
-        return pricing_inputs(option, spot, "live", now, same_live_session=True, closing_snapshot=False)
+        return pricing_inputs(option, spot, "live", now)
     mixed = option_live or spot_live
     if not mixed and (not option.trading_day or option.trading_day != spot.trading_day):
         return None
     if closed and not mixed and option.close is not None and spot.close is not None:
-        closing = pricing_inputs(option, spot, "latest", now, same_live_session=False,
-                                 closing_snapshot=True, close_time=close_time)
+        closing = pricing_inputs(option, spot, "snapshot", now, close_time=close_time)
         if closing:
             return closing
-    option_price, underlying_price = _price(option), _price(spot)
+    option_price, underlying_price = option.mid_or_last, spot.mid_or_last
     if option_price is None or underlying_price is None:
         return None
     try:

@@ -5,10 +5,9 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, time, timedelta
 from typing import Protocol
-from zoneinfo import ZoneInfo
 
-from dashboard.catalog import SECURITIES_EXCHANGES
-from dashboard.etf_market import EtfSelection, EtfSelectionResult, fresh_etf_quote, with_external_greeks
+from dashboard.catalog import CHINA, SECURITIES_EXCHANGES
+from dashboard.etf_market import EtfSelection, EtfSelectionResult
 from dashboard.greeks import FUTURES_MODEL, SPOT_MODEL, PricingInputs, PricingModel, etf_pricing_inputs, pricing_inputs
 from dashboard.market import Quote
 from dashboard.snapshots import INDEX_QUOTE_MARKET, SnapshotBatch
@@ -19,7 +18,6 @@ NANHUA_SOURCE = "南华期货"
 FOUNDER_SOURCE = "方正中期"
 _SNAPSHOT_SOURCE = "新浪财经"
 _OPENCTP = "OpenCTP"
-_CHINA = ZoneInfo("Asia/Shanghai")
 _DEFAULT_CASH_SESSIONS = ((time(9, 15), time(9, 25)), (time(9, 30), time(11, 30)), (time(13), time(15)))
 # 尚未同步到时段的商品期权，保守地按常规日盘和最长夜盘判断是否休市。
 _DEFAULT_FUTURES_SESSIONS = (
@@ -82,7 +80,6 @@ class FeedStatus:
 
 @dataclass(frozen=True)
 class MarketSnapshot:
-    primary: FeedStatus
     feeds: tuple[FeedStatus, ...]
     positions: list[PositionQuotes]
 
@@ -106,22 +103,22 @@ def _day_close(hours: Sequence[tuple[time, time]]) -> time:
 
 class MarketRouter:
     def __init__(
-        self, futures: MarketAdapter, *, etf: MarketAdapter | None = None, mode: str,
+        self, futures: MarketAdapter, *, mode: str, etf_replay: MarketAdapter | None = None,
         etf_live: Mapping[str, MarketAdapter] | None = None,
         etf_sessions: Callable[[], Mapping[str, Sequence[tuple[time, time]]]] | None = None,
         openctp_snapshots: SnapshotAdapter | None = None,
-        local_greeks: bool = False,
         futures_sessions: Callable[[str, str], Sequence[tuple[time, time]]] | None = None,
     ) -> None:
         self._openctp = openctp_snapshots if mode == "latest" else None
-        use_openctp = self._openctp is not None
-        live = dict(etf_live or {})
-        self._futures = _FuturesMarket(futures, mode, local_greeks, use_openctp, futures_sessions)
-        self._etf = _EtfMarket(etf, live, mode, local_greeks, use_openctp, etf_sessions) if etf is not None else None
-        self._adapters = [futures]
-        if etf is not None:
-            self._adapters.append(etf)
-        self._adapters.extend(live.values())
+        self._futures = _FuturesMarket(futures, mode, self._openctp is not None, futures_sessions)
+        replay = etf_replay if mode == "replay" else None
+        live = dict(etf_live or {}) if mode == "latest" else {}
+        self._etf = None
+        if replay is not None or live or self._openctp is not None:
+            self._etf = _EtfMarket(replay, live, etf_sessions)
+        self._adapters = [futures, *live.values()]
+        if replay is not None:
+            self._adapters.append(replay)
 
     def replace_subscriptions(self, positions: Iterable[PositionInstruments]) -> None:
         """按当前持仓重建各路订阅，合约与标的在同一路行情中去重。"""
@@ -146,29 +143,28 @@ class MarketRouter:
         """合并各市场的 OpenCTP 报价需求，按输入顺序返回报价和定价配对。"""
         positions = list(positions)
         futures_positions, etf_positions = _split_positions(positions)
-        now = datetime.now(_CHINA)
+        now = datetime.now(CHINA)
         futures = self._futures.prepare(futures_positions, now)
         etf = self._etf.prepare(etf_positions, now) if self._etf is not None else None
 
         needed = futures.openctp_keys()
-        if etf is not None:
-            needed.update(etf.openctp_keys())
+        if self._openctp is not None and etf is not None:
+            needed.update(etf.selection.requests)
         batch = self._openctp.get(needed) if self._openctp is not None and needed else SnapshotBatch("idle", {})
-        primary, quotes = futures.resolve(batch.quotes, batch.status)
+        primary, quotes = futures.resolve(batch)
         feeds = [primary]
         if etf is not None:
             status, etf_quotes = etf.resolve(batch)
             feeds.append(status)
             quotes.update(etf_quotes)
         unavailable = PositionQuotes(None, None, None)
-        return MarketSnapshot(primary, tuple(feeds), [quotes.get(position, unavailable) for position in positions])
+        return MarketSnapshot(tuple(feeds), [quotes.get(position, unavailable) for position in positions])
 
 
 @dataclass(frozen=True)
 class _FuturesMarket:
     adapter: MarketAdapter
     mode: str
-    local_greeks: bool
     use_openctp: bool
     trading_sessions: Callable[[str, str], Sequence[tuple[time, time]]] | None
 
@@ -183,8 +179,6 @@ class _FuturesMarket:
     def prepare(self, positions: Sequence[PositionInstruments], now: datetime) -> _FuturesSnapshot:
         status, quotes = self.adapter.snapshot()
         feed = FeedStatus(_SNAPSHOT_SOURCE if self.mode == "latest" else FUTURES_SOURCE, "期货／股指", self.mode, status)
-        if not (self.local_greeks or self.use_openctp):
-            return _FuturesSnapshot(feed, quotes, positions, now, {}, {})
 
         pricing = {}
         closing_keys = {}
@@ -200,7 +194,7 @@ class _FuturesMarket:
                 closed_since = _closed_since(now, hours) if self.use_openctp else None
                 hours_by_product[product_key] = hours, closed_since
             hours, closed_since = hours_by_product[product_key]
-            if self.local_greeks and has_underlying:
+            if has_underlying:
                 pricing[position] = (SPOT_MODEL if is_index else FUTURES_MODEL, _day_close(hours))
             if closed_since is not None:
                 underlying_market = INDEX_QUOTE_MARKET if is_index else position.exchange
@@ -228,16 +222,14 @@ class _FuturesSnapshot:
                 needed[key] = max(previous, closed_since) if previous is not None else closed_since
         return needed
 
-    def resolve(
-            self, openctp: Mapping[_QuoteKey, Quote], snapshot_status: str,
-    ) -> tuple[FeedStatus, dict[PositionInstruments, PositionQuotes]]:
-        routed = {position: self._resolve_position(position, openctp) for position in self.positions}
+    def resolve(self, batch: SnapshotBatch) -> tuple[FeedStatus, dict[PositionInstruments, PositionQuotes]]:
+        routed = {position: self._resolve_position(position, batch.quotes) for position in self.positions}
         feed = self.feed
         if self.closing_keys:
             if len(self.closing_keys) == len(routed):
-                feed = replace(feed, source=_OPENCTP, status=snapshot_status)
+                feed = replace(feed, source=_OPENCTP, status=batch.status)
             else:
-                status = "connected" if "connected" in (feed.status, snapshot_status) else feed.status
+                status = "connected" if "connected" in (feed.status, batch.status) else feed.status
                 feed = replace(feed, source=f"{feed.source} / {_OPENCTP}", status=status)
         return feed, routed
 
@@ -250,8 +242,7 @@ class _FuturesSnapshot:
             quote = openctp.get(instrument_key)
             underlying = openctp.get(underlying_key) if underlying_key is not None else None
             inputs = pricing_inputs(
-                quote, underlying, mode, self.now, same_live_session=False, closing_snapshot=True,
-                close_time=close_time,
+                quote, underlying, "snapshot", self.now, close_time=close_time,
             )
             return PositionQuotes(_OPENCTP, quote, underlying, mode,
                                   _OPENCTP if underlying is not None else None, inputs, model, close_time)
@@ -262,8 +253,7 @@ class _FuturesSnapshot:
         if model is not None and mode == "replay":
             # 回放按 Tick 的实际时刻配对，商品期货夜盘允许真正的零点报价。
             inputs = pricing_inputs(
-                quote, underlying, mode, self.now, same_live_session=False, closing_snapshot=False,
-                allow_midnight=model == FUTURES_MODEL,
+                quote, underlying, "replay", self.now, allow_midnight=model == FUTURES_MODEL,
             )
         return PositionQuotes(self.feed.source, quote, underlying, mode, greeks_inputs=inputs,
                               pricing_model=model, close_time=close_time)
@@ -280,9 +270,9 @@ def _closed_since(now: datetime, sessions: Sequence[tuple[time, time]]) -> datet
         if opening_day.weekday() >= 5:
             continue
         for start, end in sessions:
-            start_at = datetime.combine(opening_day, start, tzinfo=_CHINA)
+            start_at = datetime.combine(opening_day, start, tzinfo=CHINA)
             end_day = opening_day + timedelta(days=1) if end < start else opening_day
-            end_at = datetime.combine(end_day, end, tzinfo=_CHINA)
+            end_at = datetime.combine(end_day, end, tzinfo=CHINA)
             if start_at <= now < end_at:
                 return None
             if end_at <= now and (last_end is None or end_at > last_end):
@@ -292,24 +282,19 @@ def _closed_since(now: datetime, sessions: Sequence[tuple[time, time]]) -> datet
 
 @dataclass(frozen=True)
 class _EtfMarket:
-    adapter: MarketAdapter
+    replay: MarketAdapter | None
     live: Mapping[str, MarketAdapter]
-    mode: str
-    local_greeks: bool
-    use_openctp: bool
     trading_sessions: Callable[[], Mapping[str, Sequence[tuple[time, time]]]] | None
 
     def subscribe(self, positions: Sequence[PositionInstruments]) -> None:
         codes = {position.instrument for position in positions}
         codes.update(position.underlying for position in positions if position.underlying)
-        # ETF 的价格走柜台和 OpenCTP 且 Greeks 由本地计算时，无需订阅新浪。
-        self.adapter.subscribe(set() if self.local_greeks and self.use_openctp else codes)
+        if self.replay is not None:
+            self.replay.subscribe(codes)
         for adapter in self.live.values():
             adapter.subscribe(codes)
 
     def prepare(self, positions: Sequence[PositionInstruments], now: datetime) -> _EtfSnapshot:
-        status, quotes = self.adapter.snapshot()
-        feed = FeedStatus(_SNAPSHOT_SOURCE if self.mode == "latest" else ETF_SOURCE, "ETF 期权", self.mode, status)
         sessions = self.trading_sessions() if self.trading_sessions is not None else {}
         close_times = {}
         closed_exchanges = {}
@@ -321,64 +306,44 @@ class _EtfMarket:
             if closed_since is not None:
                 closed_exchanges[exchange] = closed_since
             close_times[exchange] = _day_close(hours or _DEFAULT_CASH_SESSIONS)
-        selection = EtfSelection.choose(
-            positions, now, closed_exchanges, self.live, self.local_greeks,
-            _OPENCTP if self.use_openctp else feed.source, self.mode,
-        )
-        return _EtfSnapshot(feed, quotes, positions, now, selection, closed_exchanges,
-                            close_times, self.local_greeks, self.use_openctp)
+        fallback, mode = (ETF_SOURCE, "replay") if self.replay is not None else (_OPENCTP, "latest")
+        selection = EtfSelection.choose(positions, now, closed_exchanges, self.live, fallback, mode)
+        return _EtfSnapshot(positions, now, selection, closed_exchanges, close_times, self.replay)
 
 
 @dataclass(frozen=True)
 class _EtfSnapshot:
-    feed: FeedStatus
-    quotes: Mapping[str, Quote]
     positions: Sequence[PositionInstruments]
     now: datetime
     selection: EtfSelection
     closed_exchanges: Mapping[str, datetime]
     close_times: Mapping[str, time]
-    local_greeks: bool
-    use_openctp: bool
-
-    def openctp_keys(self) -> Mapping[_QuoteKey, datetime | None]:
-        return self.selection.requests if self.use_openctp else {}
+    replay: MarketAdapter | None
 
     def resolve(self, batch: SnapshotBatch) -> tuple[FeedStatus, dict[PositionInstruments, PositionQuotes]]:
-        if self.use_openctp:
-            result = self.selection.resolve(batch.quotes, batch.initial)
-        else:
-            # 新浪和回放按代码返回，转换为本次 ETF 请求的交易所与代码。
+        if self.replay is not None:
+            status, quotes = self.replay.snapshot()
             requests = self.selection.requests
-            prices = {key: self.quotes[key[1]] for key in requests if key[1] in self.quotes}
-            initial = frozenset(requests) if self.feed.status == "connecting" else frozenset()
+            prices = {key: quotes[key[1]] for key in requests if key[1] in quotes}
+            initial = frozenset(requests) if status == "connecting" else frozenset()
             result = self.selection.resolve(prices, initial)
+        else:
+            result = self.selection.resolve(batch.quotes, batch.initial)
         routed = {position: self._resolve_position(position, result) for position in dict.fromkeys(self.positions)}
-        feed = replace(self.feed, source=" / ".join(result.sources), mode=result.mode, status=result.status)
+        feed = FeedStatus(" / ".join(result.sources), "ETF 期权", result.mode, result.status)
         return feed, routed
 
     def _resolve_position(self, position: PositionInstruments, result: EtfSelectionResult) -> PositionQuotes:
-        local = self.local_greeks and bool(position.underlying)
         contract = result.quotes[position.exchange, position.instrument]
         spot = result.quotes.get((position.exchange, position.underlying))
         source, quote, mode = contract.source, contract.quote, contract.mode
         underlying = spot.quote if spot else None
         underlying_source = spot.source if spot else None
-        greeks = None if local else self.quotes.get(position.instrument)
-        if quote is not None and greeks is not None:
-            if (contract.live and fresh_etf_quote(greeks, self.now)) or (
-                source == _OPENCTP and quote.trading_day == greeks.trading_day
-            ):
-                quote = with_external_greeks(quote, greeks)
-
-        if not local:
+        if not position.underlying:
             return PositionQuotes(source, quote, underlying, mode, underlying_source)
-        # 本地模型和新浪的 Delta 口径可能不同，本地计算失败时保持缺值。
-        if quote is not None:
-            quote = replace(quote, delta=None, gamma=None, theta=None, vega=None, iv=None)
         close_time = self.close_times[position.exchange]
-        if self.feed.mode == "replay":
-            inputs = pricing_inputs(quote, underlying, mode, self.now, same_live_session=False, closing_snapshot=False)
+        if mode == "replay":
+            inputs = pricing_inputs(quote, underlying, "replay", self.now)
         else:
             inputs = etf_pricing_inputs(
                 quote, underlying, self.now, close_time, option_live=contract.live,

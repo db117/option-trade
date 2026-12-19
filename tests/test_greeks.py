@@ -75,8 +75,7 @@ class GreeksTest(unittest.TestCase):
             reference.now.return_value = day_end
             database = Path(directory) / "account.sqlite3"
             app = create_app(database, futures, quote_mode="latest",
-                             openctp_snapshots=OpenCTPSnapshots(fetch_prices),
-                             local_greeks=True)
+                             openctp_snapshots=OpenCTPSnapshots(fetch_prices))
             with TestClient(app) as client:
                 self.assertEqual(client.post("/api/positions", json={
                     "exchange": "SHFE", "instrument": option, "side": "long", "quantity": 1, "entry_price": "1100",
@@ -110,7 +109,7 @@ class GreeksTest(unittest.TestCase):
             def get(self, requested):
                 return SnapshotBatch("connected", {key: quotes[key] for key in requested})
 
-        router = MarketRouter(Replay({}), mode="latest", openctp_snapshots=Snapshots(), local_greeks=True,
+        router = MarketRouter(Replay({}), mode="latest", openctp_snapshots=Snapshots(),
                               futures_sessions=lambda *_: [(time(9), time(14, 55))])
         with patch("dashboard.market_routing.datetime", wraps=datetime) as clock:
             clock.now.return_value = now
@@ -139,7 +138,6 @@ class GreeksTest(unittest.TestCase):
         option_tick = Quote("20261130", "20261130", "14:56:00", 0.04, 0.03, 0.05)
         spot_tick = replace(option_tick, last=None, bid=2.95, ask=2.97)
         etf_live = Replay({live.instrument: option_tick, live.underlying: spot_tick})
-        etf_sina = Replay()
         snapshot_quotes = {
             (index.exchange, index.instrument): close,
             (silver.exchange, silver.instrument): close,
@@ -151,12 +149,11 @@ class GreeksTest(unittest.TestCase):
             "connected", {key: snapshot_quotes[key] for key in keys if key in snapshot_quotes},
         )
         router = MarketRouter(
-            futures, etf=etf_sina, etf_live={NANHUA_SOURCE: etf_live}, mode="latest",
-            openctp_snapshots=snapshots, local_greeks=True,
+            futures, etf_live={NANHUA_SOURCE: etf_live}, mode="latest",
+            openctp_snapshots=snapshots,
             futures_sessions=lambda _, product: [(time(9), time(15) if product == "cu" else time(14, 55))],
         )
         router.replace_subscriptions(iter(positions))
-        self.assertEqual(etf_sina.instruments, set())
         with patch("dashboard.market_routing.datetime", wraps=datetime) as clock:
             clock.now.return_value = now
             result = router.snapshot(iter(positions))
@@ -168,7 +165,6 @@ class GreeksTest(unittest.TestCase):
         }
         snapshots.get.assert_called_once_with(requested)
         self.assertEqual([feed.source for feed in result.feeds], ["新浪财经 / OpenCTP", f"{NANHUA_SOURCE} / OpenCTP"])
-        self.assertEqual(result.primary, result.feeds[0])
         index_row, missing_row, silver_row, live_row, duplicate, trading_row, closed_row = result.positions
         self.assertEqual(duplicate, missing_row)
         self.assertEqual((index_row.source, index_row.quote, index_row.underlying_quote),
@@ -202,7 +198,7 @@ class GreeksTest(unittest.TestCase):
             finally:
                 catalog.close()
             market = Replay({})
-            app = create_app(database, market, catalog=catalog, local_greeks=True,
+            app = create_app(database, market, catalog=catalog,
                              quote_mode="latest")
             reference = self.enterContext(patch("dashboard.catalog.datetime", wraps=datetime))
             reference.now.return_value = datetime(2026, 11, 30, 10, tzinfo=CHINA)
@@ -240,7 +236,7 @@ class GreeksTest(unittest.TestCase):
             ]
 
         snapshots = OpenCTPSnapshots(fetch)
-        router = MarketRouter(Replay({}), mode="latest", openctp_snapshots=snapshots, local_greeks=True)
+        router = MarketRouter(Replay({}), mode="latest", openctp_snapshots=snapshots)
         positions = [PositionInstruments("CFFEX", option, code, "IO")]
         with patch("dashboard.market_routing.datetime", wraps=datetime) as clock, router.running():
             clock.now.return_value = now
@@ -259,11 +255,10 @@ class GreeksTest(unittest.TestCase):
         now = datetime(2026, 11, 30, 16, tzinfo=CHINA)
         option = Quote("20261127", "20261127", "10:10:00", 0.455, None, None)
         spot = Quote("20261127", "20261127", "10:10:02", 6.595, None, None)
-        settings = {"same_live_session": False, "closing_snapshot": False}
-        prices = pricing_inputs(option, spot, "replay", now, **settings)
+        prices = pricing_inputs(option, spot, "replay", now)
         self.assertEqual(prices, PricingInputs(datetime(2026, 11, 27, 10, 10, 2, tzinfo=CHINA), 0.455, 6.595, "replay"))
         for invalid in (replace(option, time="00:00:00"), replace(option, time="10:09:00")):
-            self.assertIsNone(pricing_inputs(invalid, spot, "replay", now, **settings))
+            self.assertIsNone(pricing_inputs(invalid, spot, "replay", now))
 
     def test_etf_uses_unlimited_snapshot_age_only_for_the_missing_side(self):
         now = datetime(2026, 11, 30, 10, 0, 2, tzinfo=CHINA)
@@ -273,8 +268,8 @@ class GreeksTest(unittest.TestCase):
         feed = Replay({SPOT: tick})
         snapshots = Mock()
         snapshots.get.return_value = SnapshotBatch("connected", {("SSE", OPTION): old})
-        router = MarketRouter(Replay(), etf=Replay(), etf_live={NANHUA_SOURCE: feed},
-                              mode="latest", local_greeks=True, openctp_snapshots=snapshots)
+        router = MarketRouter(Replay(), etf_live={NANHUA_SOURCE: feed},
+                              mode="latest", openctp_snapshots=snapshots)
         with patch("dashboard.market_routing.datetime", wraps=datetime) as clock:
             clock.now.return_value = now
             router.replace_subscriptions([position, position])
@@ -316,7 +311,6 @@ class GreeksTest(unittest.TestCase):
                 self.assertEqual((state["capital"], state["annual_rate_percent"]), ("10000", "0"))
 
     def test_dashboard_uses_local_realtime_and_closing_greeks(self):
-        sina = Replay()
         futures = Replay()
         option = Quote("20261130", "20261130", "14:40:00", 0.04, 0.044, 0.046,
                        received_at=datetime(2026, 11, 30, 14, 41, 20, tzinfo=CHINA))
@@ -343,8 +337,8 @@ class GreeksTest(unittest.TestCase):
             database = Path(directory) / "account.sqlite3"
             app = create_app(
                 database, futures, catalog=ContractCatalog(database, lambda *_: [CONTRACT]),
-                etf_market=sina, etf_live={NANHUA_SOURCE: market}, quote_mode="latest",
-                openctp_snapshots=OpenCTPSnapshots(fetch_prices), local_greeks=True,
+                etf_live={NANHUA_SOURCE: market}, quote_mode="latest",
+                openctp_snapshots=OpenCTPSnapshots(fetch_prices),
             )
             with TestClient(app) as client:
                 self.assertEqual(client.put("/api/capital", json={
@@ -354,7 +348,6 @@ class GreeksTest(unittest.TestCase):
                     "exchange": "SSE", "instrument": OPTION, "side": "short", "quantity": 1, "entry_price": "0.4",
                 })
                 self.assertEqual(result.status_code, 201)
-                self.assertEqual(sina.instruments, set())
                 self.assertEqual(market.instruments, {OPTION, SPOT})
 
                 deadline = monotonic() + 3
