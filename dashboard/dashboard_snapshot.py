@@ -1,6 +1,8 @@
 from dataclasses import asdict
 from decimal import Decimal
 from pathlib import Path
+from sqlite3 import Row
+from threading import Lock
 from typing import Literal, NotRequired
 
 from typing_extensions import TypedDict
@@ -9,8 +11,7 @@ from dashboard.catalog import SILVER_REPLAY, ContractCatalog, picker_product
 from dashboard.database import connection
 from dashboard.greeks import Greeks, PricingModel
 from dashboard.market import Quote
-from dashboard.market_routing import MarketRouter
-from dashboard.position_subscriptions import position_instruments
+from dashboard.market_routing import MarketRouter, PositionInstruments
 from dashboard.valuation import PositionForValuation, UnderlyingMetric, value_account
 
 
@@ -118,19 +119,35 @@ def _quote_fields(
     }
 
 
-class DashboardSnapshot:
+def _position_instruments(row: Row) -> PositionInstruments:
+    return PositionInstruments(row["exchange"], row["instrument"], row["underlying"], row["product"])
+
+
+class Dashboard:
     def __init__(
         self, database_path: Path, contract_catalog: ContractCatalog, market_router: MarketRouter,
     ) -> None:
         self._database_path = database_path
         self._contract_catalog = contract_catalog
         self._market_router = market_router
+        self._subscription_lock = Lock()
 
-    def build(self) -> DashboardResponse:
+    def synchronize_subscriptions(self) -> None:
+        # 持仓写入和目录后台任务均在提交后调用。串行读取和交接，避免旧集合覆盖新集合。
+        with self._subscription_lock:
+            with connection(self._database_path) as database:
+                holdings = database.execute("""
+                    SELECT DISTINCT p.exchange, p.instrument, c.underlying, c.product
+                    FROM positions AS p JOIN contracts AS c USING (exchange, instrument)
+                """).fetchall()
+            self._market_router.replace_subscriptions(_position_instruments(holding) for holding in holdings)
+
+    def snapshot(self) -> DashboardResponse:
         with connection(self._database_path) as database:
             # 目录可能在后台刷新，持仓条款和标的品种必须来自同一个读事务。
             database.execute("BEGIN")
             capital_row = database.execute("SELECT capital, annual_rate_percent FROM account WHERE id = 1").fetchone()
+            # 以下列直接进入看板响应，只查询公开字段。
             positions = database.execute("""
                 SELECT p.id, p.exchange, p.instrument, p.side, p.quantity, p.entry_price,
                        c.product, c.name, c.month, c.expiry, c.underlying, c.multiplier, c.option_type, c.strike
@@ -140,7 +157,7 @@ class DashboardSnapshot:
             groups = self._contract_catalog.greeks_underlyings(database, positions)
         capital = capital_row["capital"] if capital_row else None
         rate = (capital_row["annual_rate_percent"] if capital_row else None) or "1.5"
-        market_snapshot = self._market_router.snapshot(position_instruments(position) for position in positions)
+        market_snapshot = self._market_router.snapshot(_position_instruments(position) for position in positions)
         primary = market_snapshot.feeds[0]
         valuation_positions = []
         for position, quotes, group in zip(positions, market_snapshot.positions, groups, strict=True):
@@ -163,20 +180,8 @@ class DashboardSnapshot:
         for position, quotes, valued in zip(positions, market_snapshot.positions, valuation.positions, strict=True):
             product = picker_product(position)
             rows.append({
-                "id": position["id"],
-                "exchange": position["exchange"],
-                "instrument": position["instrument"],
-                "side": position["side"],
-                "quantity": position["quantity"],
-                "entry_price": position["entry_price"],
+                **position,
                 "product": product,
-                "name": position["name"],
-                "month": position["month"],
-                "expiry": position["expiry"],
-                "underlying": position["underlying"],
-                "multiplier": position["multiplier"],
-                "option_type": position["option_type"],
-                "strike": position["strike"],
                 "product_name": self._contract_catalog.product_name(position["exchange"], product),
                 # 仅未接入的市场没有报价模式，已接入但缺价时来源也可能为空。
                 "replay_supported": quotes.mode is not None,
@@ -213,10 +218,7 @@ class DashboardSnapshot:
                 "source": primary.source,
                 "mode": primary.mode,
                 "status": primary.status,
-                "feeds": [
-                    {"source": feed.source, "market": feed.market, "mode": feed.mode, "status": feed.status}
-                    for feed in market_snapshot.feeds
-                ],
+                "feeds": [asdict(feed) for feed in market_snapshot.feeds],
             },
             "summary": {
                 "market_value": amount(valuation.market_value),

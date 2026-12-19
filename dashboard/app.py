@@ -11,20 +11,19 @@ from pathlib import Path as FilePath
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
-from typing import Annotated, Literal, NotRequired
+from typing import Annotated, Literal
 
 from typing_extensions import TypedDict
 
 from dashboard.catalog import (
-    CatalogItem, CatalogUnavailable, Contract, ContractCatalog, InvalidContractSelection, fetch_public,
+    CatalogUnavailable, Contract, ContractCatalog, ContractList, InvalidContractSelection, fetch_public,
 )
-from dashboard.dashboard_snapshot import DashboardResponse, DashboardSnapshot, amount
+from dashboard.dashboard_snapshot import Dashboard, DashboardResponse, amount
 from dashboard.database import connection
 from dashboard.market import CtpReplay
 from dashboard.market_routing import (
     ETF_SOURCE, FOUNDER_SOURCE, FUTURES_SOURCE, NANHUA_SOURCE, MarketAdapter, MarketRouter, SnapshotAdapter,
 )
-from dashboard.position_subscriptions import PositionSubscriptions
 from dashboard.snapshots import OpenCTPSnapshots, SinaSnapshots
 
 PositionID = Annotated[int, Path(gt=0, le=2**63 - 1)]
@@ -61,13 +60,6 @@ class ExchangeRefresh(TypedDict):
     failed: bool
 
 
-class ContractList(TypedDict):
-    items: list[CatalogItem]
-    unavailable: bool
-    refreshing: NotRequired[bool]
-    refresh_failed: NotRequired[bool]
-
-
 class PositionCreated(TypedDict):
     id: int
 
@@ -91,8 +83,7 @@ def create_app(
         futures_sessions=contract_catalog.trading_sessions,
     )
 
-    subscriptions = PositionSubscriptions(database_path, market_router)
-    snapshot = DashboardSnapshot(database_path, contract_catalog, market_router)
+    dashboard = Dashboard(database_path, contract_catalog, market_router)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -110,8 +101,8 @@ def create_app(
             """)
             if "annual_rate_percent" not in {row["name"] for row in database.execute("PRAGMA table_info(account)")}:
                 database.execute("ALTER TABLE account ADD COLUMN annual_rate_percent TEXT")
-        await run_in_threadpool(contract_catalog.initialize, on_contracts_changed=subscriptions.synchronize)
-        subscriptions.synchronize()
+        await run_in_threadpool(contract_catalog.initialize, on_contracts_changed=dashboard.synchronize_subscriptions)
+        dashboard.synchronize_subscriptions()
         with ExitStack() as market_shutdown:
             try:
                 market_shutdown.enter_context(market_router.running())
@@ -133,7 +124,7 @@ def create_app(
     @app.get("/api/dashboard")
     async def get_dashboard() -> DashboardResponse:
         # 返回一次完整快照，供 HTTP 客户端主动查询。
-        return snapshot.build()
+        return dashboard.snapshot()
 
     @app.get("/api/contracts/exchanges")
     def exchanges() -> list[CodeName]:
@@ -154,13 +145,7 @@ def create_app(
     @app.get("/api/contracts")
     @app.post("/api/contracts")
     def contracts(exchange: str, product: Symbol, request: Request, wait: bool = False) -> ContractList:
-        listing = contract_catalog.contracts(exchange, product, force=request.method == "POST", wait=wait)
-        result: ContractList = {"items": listing.items, "unavailable": listing.unavailable}
-        if listing.refreshing:
-            result["refreshing"] = True
-        if listing.refresh_failed:
-            result["refresh_failed"] = True
-        return result
+        return contract_catalog.contracts(exchange, product, force=request.method == "POST", wait=wait)
 
     @app.put("/api/capital", status_code=204)
     async def set_capital(body: CapitalInput) -> None:
@@ -188,7 +173,7 @@ def create_app(
             ).lastrowid
             if position_id is None:
                 raise RuntimeError("持仓写入未返回 ID")
-        subscriptions.synchronize()
+        dashboard.synchronize_subscriptions()
         return {"id": position_id}
 
     @app.put("/api/positions/{position_id}", status_code=204)
@@ -211,7 +196,7 @@ def create_app(
             ).rowcount
             if not updated:
                 raise HTTPException(404, "持仓已移除")
-        subscriptions.synchronize()
+        dashboard.synchronize_subscriptions()
 
     @app.delete("/api/positions/{position_id}", status_code=204)
     async def delete_position(position_id: PositionID) -> None:
@@ -220,7 +205,7 @@ def create_app(
             deleted = database.execute("DELETE FROM positions WHERE id = ?", (position_id,)).rowcount
         if not deleted:
             raise HTTPException(404, "持仓已移除")
-        subscriptions.synchronize()
+        dashboard.synchronize_subscriptions()
 
     @app.websocket("/ws")
     async def stream(websocket: WebSocket) -> None:
@@ -232,7 +217,7 @@ def create_app(
         await websocket.accept()
         try:
             while True:
-                await websocket.send_json(snapshot.build())
+                await websocket.send_json(dashboard.snapshot())
                 await asyncio.sleep(1)
         except WebSocketDisconnect:
             pass

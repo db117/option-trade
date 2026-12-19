@@ -12,7 +12,7 @@ from pathlib import Path
 from sqlite3 import Connection, Row
 from threading import Lock
 from time import monotonic, time as timestamp
-from typing import Any, NamedTuple, cast
+from typing import Any, Literal, NotRequired, cast
 from urllib.parse import urlencode
 from urllib.request import urlopen
 from zoneinfo import ZoneInfo
@@ -86,21 +86,11 @@ class CatalogItem(TypedDict):
     price_tick: float | None
 
 
-class CatalogRefresh(NamedTuple):
-    pending: bool
-    failed: bool
-
-
-class ContractListing(NamedTuple):
+class ContractList(TypedDict):
     items: list[CatalogItem]
     unavailable: bool
-    refreshing: bool
-    refresh_failed: bool
-
-
-class ContractLookup(NamedTuple):
-    contract: Contract | None
-    unavailable: bool
+    refreshing: NotRequired[bool]
+    refresh_failed: NotRequired[bool]
 
 
 PublicFetcher = Callable[[str, Mapping[str, str]], Sequence[object]]
@@ -234,14 +224,7 @@ class ContractCatalog:
                     name TEXT NOT NULL, month TEXT NOT NULL, expiry TEXT NOT NULL, underlying TEXT NOT NULL,
                     multiplier INTEGER NOT NULL, option_type TEXT NOT NULL, strike REAL,
                     catalog_imported INTEGER NOT NULL DEFAULT 0,
-                    listed
-                    INTEGER
-                    NOT
-                    NULL
-                    DEFAULT
-                    1,
-                    price_tick
-                    REAL,
+                    listed INTEGER NOT NULL DEFAULT 1, price_tick REAL,
                     PRIMARY KEY (exchange, instrument)
                 )
             """)
@@ -254,31 +237,11 @@ class ContractCatalog:
                 if name not in columns:
                     database.execute(f"ALTER TABLE contracts ADD COLUMN {name} {declaration}")
             database.execute("""
-                             CREATE TABLE IF NOT EXISTS contract_sync
-                             (
-                                 exchange
-                                 TEXT
-                                 PRIMARY
-                                 KEY,
-                                 succeeded_at
-                                 REAL
-                                 NOT
-                                 NULL
-                             )
-                             """)
+                CREATE TABLE IF NOT EXISTS contract_sync (exchange TEXT PRIMARY KEY, succeeded_at REAL NOT NULL)
+            """)
             database.execute("""
-                             CREATE TABLE IF NOT EXISTS market_metadata
-                             (
-                                 endpoint
-                                 TEXT
-                                 PRIMARY
-                                 KEY,
-                                 payload
-                                 TEXT
-                                 NOT
-                                 NULL
-                             )
-                             """)
+                CREATE TABLE IF NOT EXISTS market_metadata (endpoint TEXT PRIMARY KEY, payload TEXT NOT NULL)
+            """)
             self._metadata = {
                 row["endpoint"]: json.loads(row["payload"])
                 for row in database.execute("SELECT endpoint, payload FROM market_metadata")
@@ -504,34 +467,32 @@ class ContractCatalog:
     def refresh_exchange(self, exchange: str) -> bool:
         """手动刷新整个交易所的合约，等待完成后报告是否成功。"""
         _require_exchange(exchange)
-        return not self._refresh(exchange, force=True).failed
+        return self._refresh(exchange, force=True) == "ready"
 
-    def _refresh(self, exchange: str, *, force: bool = False, wait: bool = False) -> CatalogRefresh:
+    def _refresh(
+        self, exchange: str, *, force: bool = False, wait: bool = False,
+    ) -> Literal["ready", "refreshing", "failed"]:
         """返回刷新是否仍在进行、是否失败，调用方可以继续读取本地目录。"""
         if self._fetch is None:
-            return CatalogRefresh(False, False)
+            return "ready"
         # 多个界面查询同一交易所时共用同步任务，失败后的冷却期内继续使用本地目录。
-        with self._jobs_lock:
+        with self._jobs_lock, connection(self._database_path) as database:
             job = self._jobs.get(exchange)
+            imported = self._is_imported(database, exchange)
             if job is None or job.done():
-                with connection(self._database_path) as database:
-                    saved = database.execute(
-                        "SELECT succeeded_at FROM contract_sync WHERE exchange = ?", (exchange,),
-                    ).fetchone()
-                    imported = self._is_imported(database, exchange)
+                saved = database.execute(
+                    "SELECT succeeded_at FROM contract_sync WHERE exchange = ?", (exchange,),
+                ).fetchone()
                 if not force and saved and timestamp() - saved["succeeded_at"] <= WEEK:
-                    return CatalogRefresh(False, False)
+                    return "ready"
                 if not force and monotonic() < self._retry_at.get(exchange, 0):
-                    return CatalogRefresh(False, True)
+                    return "failed"
                 job = self._worker.submit(self._sync_exchange, exchange)
                 self._jobs[exchange] = job
-            else:
-                with connection(self._database_path) as database:
-                    imported = self._is_imported(database, exchange)
         # 首次导入和手动刷新需要等结果。已有目录的自动周更由后台完成。
         if wait or force or not imported:
-            return CatalogRefresh(False, not job.result())
-        return CatalogRefresh(True, False)
+            return "ready" if job.result() else "failed"
+        return "refreshing"
 
     def _sync_exchange(self, exchange: str) -> bool:
         contracts = self._fetch_exchange(exchange)
@@ -649,11 +610,11 @@ class ContractCatalog:
         if self._on_contracts_changed is not None:
             self._on_contracts_changed()
 
-    def contracts(self, exchange: str, product: str, *, force: bool = False, wait: bool = False) -> ContractListing:
+    def contracts(self, exchange: str, product: str, *, force: bool = False, wait: bool = False) -> ContractList:
         """查询可选合约，并报告目录同步状态。"""
         if product not in self.product_names(exchange):
             raise InvalidContractSelection("无法识别此品种")
-        refresh = CatalogRefresh(False, False)
+        refresh = "ready"
         if force or not product.endswith("_spot"):
             refresh = self._refresh(exchange, force=force, wait=wait)
 
@@ -674,7 +635,12 @@ class ContractCatalog:
             ).fetchall()
             unavailable = not is_spot and self._fetch is not None and not self._is_imported(database, exchange)
         items = [cast(CatalogItem, {**row, "product": picker_product(row)}) for row in rows]
-        return ContractListing(items, unavailable, refresh.pending, refresh.failed and not unavailable)
+        result: ContractList = {"items": items, "unavailable": unavailable}
+        if refresh == "refreshing":
+            result["refreshing"] = True
+        elif refresh == "failed" and not unavailable:
+            result["refresh_failed"] = True
+        return result
 
     def resolve_contract(
         self, exchange: str, instrument: str, *, original: tuple[str, str] | None = None,
@@ -700,7 +666,7 @@ class ContractCatalog:
                 return repaired
         return contract
 
-    def _find(self, exchange: str, instrument: str) -> ContractLookup:
+    def _find(self, exchange: str, instrument: str) -> tuple[Contract | None, bool]:
         # 按交易所和合约代码定位资料，优先匹配原始大小写，其次兼容大小写不同的输入。
         with connection(self._database_path) as database:
             row = database.execute(f"""
@@ -708,5 +674,5 @@ class ContractCatalog:
                 ORDER BY (instrument = ?) DESC, catalog_imported DESC, instrument LIMIT 1
             """, (exchange, instrument, instrument)).fetchone()
             if row is not None:
-                return ContractLookup(Contract(**row), False)
-            return ContractLookup(None, self._fetch is not None and not self._is_imported(database, exchange))
+                return Contract(**row), False
+            return None, self._fetch is not None and not self._is_imported(database, exchange)

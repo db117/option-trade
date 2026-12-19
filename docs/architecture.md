@@ -16,7 +16,7 @@ config:
 flowchart TB
     UI["浏览器 · Vue 3<br/>index.html / app.js / dashboard.css"]:::entry
     API["FastAPI · 应用入口<br/>dashboard/app.py"]:::entry
-    VIEW["看板快照<br/>dashboard_snapshot.py"]:::entry
+    VIEW["看板快照与持仓行情订阅<br/>dashboard_snapshot.py"]:::entry
     CAT["合约目录与选择规则<br/>catalog.py / products.py"]:::data
     DB["SQLite 访问<br/>database.py"]:::data
     STORE[("账户与持仓<br/>合约目录与手录利率")]:::data
@@ -28,7 +28,8 @@ flowchart TB
     UI <-->|" HTTP / WebSocket "| API
     API -->|" 查询可选合约、解析持仓合约 "| CAT
     API -->|" 写入本金与持仓 "| DB
-    API -->|" HTTP 查询与 WebSocket 推送 "| VIEW
+    API -->|" 查询、推送和持仓变更 "| VIEW
+    CAT -->|" 目录变更后更新订阅 "| VIEW
     VIEW -->|" 读取本金与持仓 "| DB
     VIEW -->|" 批量识别标的与品种名称 "| CAT
     VIEW -->|" 持仓代码与标的 "| ROUTER
@@ -62,7 +63,7 @@ config:
 sequenceDiagram
     actor U as 浏览器 · app.js
     participant A as FastAPI · app.py
-    participant S as 看板快照 · dashboard_snapshot.py
+    participant S as 看板 · dashboard_snapshot.py
     participant C as 合约目录 · catalog.py
     participant D as SQLite · database.py
     participant M as 行情路由 · market_routing.py
@@ -75,8 +76,10 @@ sequenceDiagram
     U ->> A: POST /api/positions
     A ->> C: 解析可录入的合约
     C -->> A: 返回校验后的合约，或报告目录状态
-    A ->> D: 写入持仓，再读取所有当前合约及标的
-    A ->> M: 持仓行情订阅模块重算目标订阅
+    A ->> D: 写入并提交持仓
+    A ->> S: 更新持仓行情订阅
+    S ->> D: 读取所有当前合约及标的
+    S ->> M: 替换各路订阅
     A -->> U: 201 和持仓 ID
 
     loop /ws 已连接时按秒推送
@@ -100,11 +103,11 @@ sequenceDiagram
 - **表单和写入**。`GET /api/contracts/exchanges`、`GET /api/contracts/products`、`GET /api/contracts` 为表单提供选项。
   `POST /api/contracts`、`POST /api/contracts/refresh`、`POST /api/market-metadata/sync`
   支持手动刷新。`ContractCatalog` 决定何时刷新、哪些合约可新选，以及编辑持仓时是否可沿用过期或下架的原合约。
-  目录按交易所首次按需导入，距上次成功超过一周时可在后台刷新，失败时可继续使用已有目录。FastAPI 把目录结果转换为 HTTP 响应。
+  目录按交易所首次按需导入，距上次成功超过一周时可在后台刷新，失败时可继续使用已有目录。合约列表和刷新状态由目录直接返回。
   `PUT /api/capital` 更新本金。编辑和删除持仓分别使用 `PUT`、`DELETE /api/positions/{position_id}`。
-- **持仓行情订阅**。持仓写入、合约目录导入和标的修复在提交后触发 `position_subscriptions.py` 重算。模块串行读取已提交的持仓和合约条款并交接给行情路由。
+- **持仓行情订阅**。持仓写入、合约目录导入和标的修复在提交后调用 `Dashboard.synchronize_subscriptions()`，串行读取持仓和合约条款并交给行情路由。
   手动刷新和显式等待刷新的请求在交接后返回，自动周更在后台完成交接。行情适配器异步提交订阅、获取报价。
-- **读取和显示**。`GET /api/dashboard` 和 `/ws` 共用 `DashboardSnapshot.build()`，由看板快照模块按持仓顺序关联行情与估值，并显式映射公开字段。
+- **读取和显示**。`GET /api/dashboard` 和 `/ws` 共用 `Dashboard.snapshot()`。查询显式列出公开字段，行情按合约去重后按持仓顺序逐笔估值。
   浏览器使用 `/ws` 更新 Vue
   的看板状态，断线约一秒后重连。`app.js` 的 `usePositionForm()` 管理录入与编辑草稿，负责重置联动选项、读取合约目录和显示刷新进度。
   只有当前选择器内对应列表的最新请求可以填写选项和提示；关闭表单或切走后回到同一选项，旧响应也会失效。实时推送只更新看板快照。
@@ -189,8 +192,8 @@ ETF 行情状态只按本次看板快照所需的 ETF 报价判断。期货缓�
 | 从哪里开始           | 对应代码                                                                                                                                                                                                                                                                                                                                                                             |
 |----------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | 看页面和维护表单     | [`frontend/index.html`](../frontend/index.html) 为模板，[`frontend/app.js`](../frontend/app.js) 管理状态、HTTP 与 WebSocket，[`frontend/dashboard.css`](../frontend/dashboard.css) 管理样式。[`package.json`](../frontend/package.json) 与 [`package-lock.json`](../frontend/package-lock.json) 固定前端依赖。                                                                       |
-| 跟踪应用组装和持久化 | [`app.py`](../dashboard/app.py) 的 `create_app()` 和 `lifespan()` 是主入口。持仓行情订阅由 [`position_subscriptions.py`](../dashboard/position_subscriptions.py) 管理。[`database.py`](../dashboard/database.py) 管理 SQLite 连接。`app.py` 初始化 `account` 和 `positions`。`catalog.py` 初始化 `contracts`、`contract_sync`、`market_metadata`。 |
-| 跟踪看板快照         | [`dashboard_snapshot.py`](../dashboard/dashboard_snapshot.py) 读取本金和持仓、关联行情与估值并生成 HTTP 与 WebSocket 共用的输出。                                                                                                                                                                                                                                                    |
+| 跟踪应用组装和持久化 | [`app.py`](../dashboard/app.py) 的 `create_app()` 和 `lifespan()` 是主入口。[`database.py`](../dashboard/database.py) 管理 SQLite 连接。`app.py` 初始化 `account` 和 `positions`。`catalog.py` 初始化 `contracts`、`contract_sync`、`market_metadata`。 |
+| 跟踪看板快照与订阅   | [`dashboard_snapshot.py`](../dashboard/dashboard_snapshot.py) 根据已提交的持仓更新行情订阅，读取本金和持仓、关联行情与估值并生成 HTTP 与 WebSocket 共用的输出。                                                                                                                                                                                                                                                    |
 | 跟踪行情和计算       | [`market_routing.py`](../dashboard/market_routing.py) 的 `replace_subscriptions()` 和 `snapshot()` 连接持仓与 [`market.py`](../dashboard/market.py)、[`snapshots.py`](../dashboard/snapshots.py)。[`greeks.py`](../dashboard/greeks.py) 定价，[`valuation.py`](../dashboard/valuation.py) 输出持仓及账户指标。                                                                       |
 | 检查运行环境与数据源 | [`Dockerfile`](../Dockerfile)、[`compose.yaml`](../compose.yaml)、[`requirements.txt`](../requirements.txt) 和 [`requirements-dashboard.txt`](../requirements-dashboard.txt) 定义构建、运行和依赖。[`ctp_market_data_smoke.py`](../scripts/ctp_market_data_smoke.py) 由 `market-data` 容器独立运行，直连指定 SDK 前置，订阅一个合约，输出首条 Tick 后释放 SDK。                      |
 | 验证端到端行为和模型 | [`test_dashboard.py`](../tests/test_dashboard.py) 用可控行情验证 API、WebSocket、目录、持久化及估值。[`test_greeks.py`](../tests/test_greeks.py) 覆盖模型、利率设置、行情配对以及看板集成。                                                                                                                                                                                          |
