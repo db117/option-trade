@@ -276,6 +276,7 @@
             <table>
               <thead><tr>
                   <th scope="col">标的</th>
+                  <th scope="col" title="按北京时间计算自然日，到期当天显示距日盘收盘的分钟数">距到期</th>
                   <th scope="col">方向 / 数量</th>
                   <th scope="col">开仓均价</th>
                 <th scope="col">买一 / 卖一</th><th scope="col">估值价</th><th scope="col">浮动盈亏</th>
@@ -298,6 +299,13 @@
                                 </template>
                             </template>
                         </small>
+                    </td>
+                    <td>
+                        <template v-if="position.days_to_expiry == null">—</template>
+                        <template v-else-if="position.days_to_expiry > 0">{{ position.days_to_expiry }} 天</template>
+                        <b v-else-if="position.minutes_to_expiry > 0">{{ position.minutes_to_expiry }} 分钟</b>
+                        <template v-else>已到期</template>
+                        <small v-if="position.expiry">{{ position.expiry }}</small>
                     </td>
                     <td>{{ position.side === 'long' ? '买入' : '卖出' }} · {{ position.quantity }}
                         {{ position.product.endsWith('_spot') ? '股' : '手' }}<small>乘数 {{

@@ -84,6 +84,7 @@ class FeedStatus:
 
 @dataclass(frozen=True)
 class MarketSnapshot:
+    as_of: datetime
     feeds: tuple[FeedStatus, ...]
     positions: list[PositionQuotes]
 
@@ -161,7 +162,7 @@ class MarketRouter:
             feeds.append(feed)
             quotes.update(routed)
         unavailable = PositionQuotes(None, None, None)
-        return MarketSnapshot(tuple(feeds), [quotes.get(position, unavailable) for position in positions])
+        return MarketSnapshot(now, tuple(feeds), [quotes.get(position, unavailable) for position in positions])
 
 
 class _FuturesSnapshot:
@@ -174,7 +175,7 @@ class _FuturesSnapshot:
         status, self.quotes = adapter.snapshot()
         self.feed = FeedStatus(_SNAPSHOT_SOURCE if mode == "latest" else FUTURES_SOURCE, "期货／股指", mode, status)
         self.requests: dict[_QuoteKey, datetime] = {}
-        self.pricing: dict[PositionInstruments, tuple[PricingModel, time]] = {}
+        self.pricing: dict[PositionInstruments, tuple[PricingModel | None, time]] = {}
         self.closing_keys: dict[PositionInstruments, tuple[_QuoteKey, _QuoteKey | None]] = {}
         hours_by_product = {}
         for position in positions:
@@ -188,8 +189,8 @@ class _FuturesSnapshot:
                 closed_since = _closed_since(now, hours) if use_openctp else None
                 hours_by_product[product_key] = _day_close(hours), closed_since
             close_time, closed_since = hours_by_product[product_key]
-            if has_underlying:
-                self.pricing[position] = (SPOT_MODEL if is_index else FUTURES_MODEL, close_time)
+            model = SPOT_MODEL if is_index else FUTURES_MODEL
+            self.pricing[position] = (model if has_underlying else None, close_time)
             if closed_since is not None:
                 underlying_market = INDEX_QUOTE_MARKET if is_index else position.exchange
                 underlying_key = (underlying_market, position.underlying) if has_underlying else None
@@ -212,7 +213,7 @@ class _FuturesSnapshot:
 
     def _resolve_position(self, position: PositionInstruments, openctp: Mapping[_QuoteKey, Quote]) -> PositionQuotes:
         mode = self.feed.mode
-        model, close_time = self.pricing.get(position, (None, None))
+        model, close_time = self.pricing[position]
         closing = self.closing_keys.get(position)
         if closing is not None:
             instrument_key, underlying_key = closing

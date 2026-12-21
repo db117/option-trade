@@ -144,6 +144,8 @@ class DashboardTest(unittest.TestCase):
                 self.assertEqual(response.status_code, 201)
                 self.assertEqual(etf_market.instruments, {"510050"})
                 position, = client.get("/api/dashboard").json()["positions"]
+                self.assertIsNone(position["days_to_expiry"])
+                self.assertIsNone(position["minutes_to_expiry"])
                 self.assertEqual((position["product"], position["quantity"], position["pnl"]),
                                  ("510050_spot", 100, "10"))
                 self.assertEqual(client.get("/api/dashboard").json()["underlying_greeks"],
@@ -684,6 +686,27 @@ class DashboardTest(unittest.TestCase):
                 result = client.get(path + "&wait=true").json()
                 self.assertEqual(result["items"][0]["underlying"], "ag3009")
                 self.assertEqual(replay.instruments, set())
+
+    def test_expiry_switches_to_minutes_on_last_day_without_quotes(self):
+        with TemporaryDirectory() as directory, patch("dashboard.market_routing.datetime", wraps=datetime) as clock:
+            with TestClient(create_app(Path(directory) / "account.sqlite3", Replay({}))) as client:
+                added = client.post("/api/positions", json={
+                    "exchange": "SHFE", "instrument": "ag2701C9700", "side": "long",
+                    "quantity": 1, "entry_price": "100",
+                })
+                self.assertEqual(added.status_code, 201)
+                for instant, expected in [
+                    ("2026-12-24T23:59:59", (1, None)),
+                    ("2026-12-25T00:00:00", (0, 900)),
+                    ("2026-12-25T14:59:01", (0, 1)),
+                    ("2026-12-25T15:00:00", (0, 0)),
+                    ("2026-12-26T10:00:00", (0, None)),
+                ]:
+                    with self.subTest(instant=instant):
+                        clock.now.return_value = datetime.fromisoformat(instant).replace(
+                            tzinfo=ZoneInfo("Asia/Shanghai"))
+                        row, = client.get("/api/dashboard").json()["positions"]
+                        self.assertEqual((row["days_to_expiry"], row["minutes_to_expiry"]), expected)
 
     def test_expired_contract_can_only_be_kept_on_its_existing_position(self):
         expiring = {

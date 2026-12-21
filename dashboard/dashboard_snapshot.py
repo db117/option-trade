@@ -1,10 +1,11 @@
 from dataclasses import asdict
+from datetime import date, datetime, time
 from decimal import Decimal
+from math import ceil
 from pathlib import Path
 from sqlite3 import Row
 from threading import Lock
 from typing import Literal, NotRequired
-
 from typing_extensions import TypedDict
 
 from dashboard.catalog import SILVER_REPLAY, ContractCatalog, picker_product
@@ -26,6 +27,8 @@ class DashboardPosition(TypedDict):
     name: str
     month: str
     expiry: str
+    days_to_expiry: int | None
+    minutes_to_expiry: int | None
     underlying: str
     multiplier: int
     option_type: str
@@ -96,6 +99,17 @@ class DashboardResponse(TypedDict):
 def amount(value: Decimal | None) -> str | None:
     # 金额以十进制字符串返回，避免序列化成浮点数时引入舍入误差。
     return format(value.normalize(), "f") if value is not None else None
+
+
+def _time_to_expiry(expiry: str, close_time: time | None, now: datetime) -> tuple[int | None, int | None]:
+    if not expiry:
+        return None, None
+    last_day = date.fromisoformat(expiry)
+    days = (last_day - now.date()).days
+    if days != 0:
+        return max(days, 0), None
+    close = datetime.combine(last_day, close_time or time(15), tzinfo=now.tzinfo)
+    return 0, max(0, ceil((close - now).total_seconds() / 60))
 
 
 def _quote_fields(
@@ -179,8 +193,11 @@ class Dashboard:
         rows: list[DashboardPosition] = []
         for position, quotes, valued in zip(positions, market_snapshot.positions, valuation.positions, strict=True):
             product = picker_product(position)
+            days, minutes = _time_to_expiry(position["expiry"], quotes.close_time, market_snapshot.as_of)
             rows.append({
                 **position,
+                "days_to_expiry": days,
+                "minutes_to_expiry": minutes,
                 "product": product,
                 "product_name": self._contract_catalog.product_name(position["exchange"], product),
                 # 仅未接入的市场没有报价模式，已接入但缺价时来源也可能为空。
