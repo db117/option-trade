@@ -1,0 +1,21 @@
+dashboard/market_routing.py
+  s_e587d3a15a594b::t_47eecb8e47b1cc 87,165,178,192-193,216
+frontend/index.html
+  s_e587d3a15a594b::t_5fd1e5c00ff66c 279,303-309
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "953f063a74244f362fe2b4bfd6c88235946e23aa",
+  "prompts": {},
+  "sessions": {
+    "s_e587d3a15a594b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29761-df47-7813-8baa-c3d13c772afc",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zhangdabing <zhangdabing@autohome.com.cn>"
+    }
+  }
+}
