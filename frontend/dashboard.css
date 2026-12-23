@@ -42,13 +42,14 @@ main { padding-block: 36px 64px; }
 
 .overview {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 16px;
 }
+.risk-overview { margin-top: 16px; grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .card, .panel { border: 1px solid var(--border); border-radius: 12px; background: #fff; }
 .card { min-height: 145px; padding: 22px; display: grid; align-content: start; justify-items: start; gap: 8px; }
 .card span { color: var(--quiet); font-size: 14px; }
-.card strong { font-size: clamp(23px, 3.2vw, 34px); overflow-wrap: anywhere; }
+.card strong { font-size: clamp(23px, 2.6vw, 34px); overflow-wrap: anywhere; }
 small { color: var(--quiet); font-size: 12px; }
 .gain { color: #a13234; }
 .loss { color: #087054; }
@@ -160,11 +161,17 @@ input, select { min-height: 35px; width: 172px; border: 1px solid #a8bdb3; borde
 .error { margin-bottom: 16px; padding: 12px 16px; border: 1px solid #e6b4b3; border-radius: 6px; background: #fff4f3; color: #8a2929; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 
+@media (min-width: 681px) and (max-width: 1020px) {
+  .overview:not(.risk-overview) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .card { padding: 16px; min-height: 125px; }
+}
+
 @media (max-width: 680px) {
   .topbar, main { padding-inline: 16px; }
   .topbar { align-items: flex-start; flex-direction: column; padding-block: 16px; gap: 6px; }
   main { padding-top: 20px; }
   .overview { grid-template-columns: 1fr; gap: 8px; }
+  .risk-overview { margin-top: 8px; }
   .card { min-height: 0; padding: 14px 16px; }
   .section-heading, .position-form, .editor { padding-inline: 16px; }
   .contract-picker { grid-template-columns: 1fr; }

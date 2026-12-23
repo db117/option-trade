@@ -61,8 +61,12 @@ class DashboardSummary(TypedDict):
     count: int
     valued_count: int
     estimated_equity: str | None
+    assignment_notional: str | None
+    assignment_count: int
+    assignment_covered_count: int
     gross_exposure: str | None
     gross_leverage: str | None
+    leverage_count: int
     leverage_covered_count: int
     has_estimates: bool
 
@@ -101,15 +105,13 @@ def amount(value: Decimal | None) -> str | None:
     return format(value.normalize(), "f") if value is not None else None
 
 
-def _time_to_expiry(expiry: str, close_time: time | None, now: datetime) -> tuple[int | None, int | None]:
-    if not expiry:
+def _time_to_expiry(expires_at: datetime | None, now: datetime) -> tuple[int | None, int | None]:
+    if expires_at is None:
         return None, None
-    last_day = date.fromisoformat(expiry)
-    days = (last_day - now.date()).days
+    days = (expires_at.date() - now.date()).days
     if days != 0:
         return max(days, 0), None
-    close = datetime.combine(last_day, close_time or time(15), tzinfo=now.tzinfo)
-    return 0, max(0, ceil((close - now).total_seconds() / 60))
+    return 0, max(0, ceil((expires_at - now).total_seconds() / 60))
 
 
 def _quote_fields(
@@ -173,8 +175,14 @@ class Dashboard:
         rate = (capital_row["annual_rate_percent"] if capital_row else None) or "1.5"
         market_snapshot = self._market_router.snapshot(_position_instruments(position) for position in positions)
         primary = market_snapshot.feeds[0]
+        as_of = market_snapshot.as_of
         valuation_positions = []
         for position, quotes, group in zip(positions, market_snapshot.positions, groups, strict=True):
+            expires_at = None
+            if position["expiry"]:
+                expires_at = datetime.combine(
+                    date.fromisoformat(position["expiry"]), quotes.close_time or time(15), tzinfo=as_of.tzinfo,
+                )
             valuation_positions.append(PositionForValuation(
                 side=position["side"],
                 quantity=position["quantity"],
@@ -183,17 +191,18 @@ class Dashboard:
                 quotes=quotes,
                 option_type=position["option_type"],
                 strike=position["strike"],
-                expiry=position["expiry"],
+                expires_at=expires_at,
                 greeks_underlying=group,
             ))
         valuation = value_account(
             Decimal(capital) if capital is not None else None, valuation_positions, quote_mode=primary.mode,
-            annual_rate=float(Decimal(rate) / 100),
+            annual_rate=float(Decimal(rate) / 100), as_of=as_of,
         )
         rows: list[DashboardPosition] = []
-        for position, quotes, valued in zip(positions, market_snapshot.positions, valuation.positions, strict=True):
+        for position, inputs, valued in zip(positions, valuation_positions, valuation.positions, strict=True):
+            quotes = inputs.quotes
             product = picker_product(position)
-            days, minutes = _time_to_expiry(position["expiry"], quotes.close_time, market_snapshot.as_of)
+            days, minutes = _time_to_expiry(inputs.expires_at, as_of)
             rows.append({
                 **position,
                 "days_to_expiry": days,
@@ -244,9 +253,13 @@ class Dashboard:
                 "count": len(rows),
                 "valued_count": valuation.valued_count,
                 "estimated_equity": amount(valuation.estimated_equity),
+                "assignment_notional": amount(valuation.assignment_notional),
+                "assignment_count": valuation.assignment_count,
+                "assignment_covered_count": valuation.assignment_covered_count,
                 "gross_exposure": amount(valuation.gross_exposure),
                 "has_estimates": any(row["greeks_quality"] == "estimated" for row in rows),
                 "gross_leverage": amount(valuation.gross_leverage),
+                "leverage_count": valuation.leverage_count,
                 "leverage_covered_count": valuation.leverage_covered_count,
             },
             "underlying_greeks": {

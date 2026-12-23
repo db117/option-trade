@@ -121,6 +121,8 @@ class DashboardTest(unittest.TestCase):
         trading_date = datetime(2026, 11, 30, 10, tzinfo=ZoneInfo("Asia/Shanghai"))
         self.catalog_clock = self.enterContext(patch("dashboard.catalog.datetime", wraps=datetime))
         self.catalog_clock.now.return_value = trading_date
+        self.market_clock = self.enterContext(patch("dashboard.market_routing.datetime", wraps=datetime))
+        self.market_clock.now.return_value = trading_date
 
     def test_etf_spot_can_be_saved_and_valued_in_shares_without_an_option_catalog(self):
         etf_market = Replay({"510050": Quote("20261127", "20261127", "10:42:00", 3, 2.99, 3.01)})
@@ -198,9 +200,61 @@ class DashboardTest(unittest.TestCase):
                 self.assertEqual(client.put("/api/capital", json={"capital": "99850"}).status_code, 204)
                 with client.websocket_connect("/ws") as stream:
                     summary = stream.receive_json()["summary"]
+                    self.assertEqual(summary["assignment_notional"], "145500")
+                    self.assertEqual((summary["assignment_covered_count"], summary["assignment_count"]), (1, 1))
                     self.assertEqual(summary["gross_exposure"], "247500")
                     self.assertEqual(summary["estimated_equity"], "100000")
                     self.assertEqual(summary["gross_leverage"], "2.475")
+
+    @patch.dict(PRICING_MODELS, {FUTURES_MODEL: fixed_futures_greeks})
+    def test_expiry_removes_risk_but_preserves_positions_and_pnl_even_with_older_quotes(self):
+        option = Quote("20261127", "20261127", "15:00:00", 105, 104, 106)
+        future = Quote("20261127", "20261127", "15:00:00", 11000, 10999, 11001)
+        market = Replay({"ag2701C9700": option, "ag2701": future, "ag2702C9700": option, "ag2702": future})
+        with TemporaryDirectory() as directory:
+            database = Path(directory) / "account.sqlite3"
+            catalog = ContractCatalog(database)
+            with TestClient(create_app(database, market, catalog=catalog)) as client:
+                catalog._import_exchange("SHFE", [
+                    Contract("SHFE", "ag_o", "ag2702C9700", "ag2702C9700", "2027-02", "2027-01-20",
+                             "ag2702", 15, "1", 9700),
+                    Contract("SHFE", "ag", "ag2702", "ag2702", "2027-02", "2027-02-18", "", 15, "", None),
+                ])
+                self.assertEqual(client.put("/api/capital", json={"capital": "99700"}).status_code, 204)
+                for code in ("ag2701C9700", "ag2702C9700") * 2:
+                    result = client.post("/api/positions", json={
+                        "exchange": "SHFE", "instrument": code, "side": "long", "quantity": 1, "entry_price": "100",
+                    })
+                    self.assertEqual(result.status_code, 201)
+
+                close = datetime(2026, 12, 25, 15, tzinfo=ZoneInfo("Asia/Shanghai"))
+                self.market_clock.now.return_value = close.replace(hour=14, minute=59, second=59)
+                before = client.get("/api/dashboard").json()
+                self.assertEqual(before["summary"]["gross_exposure"], "330000")
+                self.market_clock.now.return_value = close
+                state = client.get("/api/dashboard").json()
+                self.assertEqual(len(state["positions"]), 4)
+                summary = state["summary"]
+                self.assertEqual((summary["count"], summary["valued_count"], summary["pnl"]), (4, 4, "300"))
+                self.assertEqual(summary["gross_exposure"], "165000")
+                self.assertEqual(summary["gross_leverage"], "1.65")
+                self.assertEqual((summary["leverage_covered_count"], summary["leverage_count"]), (2, 2))
+                group, = state["underlying_greeks"]["groups"]
+                self.assertEqual(group["position_count"], 2)
+                self.assertEqual(group["metrics"]["delta"], {"value": "1", "covered_count": 2})
+                self.assertEqual(group["metrics"]["average_delta"], {"value": "0.5", "covered_count": 2})
+
+                del market.quotes["ag2702"]
+                partial = client.get("/api/dashboard").json()
+                self.assertEqual(partial["summary"]["leverage_covered_count"], 0)
+                self.assertEqual(partial["summary"]["leverage_count"], 2)
+                self.assertIsNone(partial["summary"]["gross_leverage"])
+
+                self.market_clock.now.return_value = datetime(2027, 1, 21, 10, tzinfo=close.tzinfo)
+                expired = client.get("/api/dashboard").json()
+                self.assertEqual(expired["underlying_greeks"], {"groups": [], "unidentified_count": 0})
+                self.assertEqual(expired["summary"]["leverage_count"], 0)
+                self.assertEqual(expired["summary"]["gross_leverage"], "0")
 
     @patch.dict(PRICING_MODELS, {FUTURES_MODEL: fixed_futures_greeks})
     def test_commodity_greeks_net_across_underlying_months_with_per_metric_coverage(self):
@@ -234,7 +288,7 @@ class DashboardTest(unittest.TestCase):
                 for holding in (
                     position,
                     {**position, "instrument": "ag2702P9800", "side": "short", "quantity": 3},
-                    {**position, "instrument": "ag2703C9800"},
+                    {**position, "instrument": "ag2703C9800", "side": "short"},
                     {**position, "instrument": "AG2702"},
                 ):
                     response = client.post("/api/positions", json=holding)
@@ -244,6 +298,9 @@ class DashboardTest(unittest.TestCase):
 
                 state = client.get("/api/dashboard").json()
                 self.assertEqual(len(state["positions"]), 4)
+                # 已归组的卖出认沽和未归组的卖出认购各 294000 元。
+                self.assertEqual(state["summary"]["assignment_notional"], "588000")
+                self.assertEqual(state["summary"]["assignment_count"], 2)
                 aggregates = state["underlying_greeks"]
                 self.assertEqual(aggregates, {
                     "unidentified_count": 1,
@@ -251,10 +308,12 @@ class DashboardTest(unittest.TestCase):
                         "exchange": "SHFE", "code": "AG", "name": "白银", "position_count": 2, "has_estimates": False,
                         "metrics": {
                             "delta": {"value": "1.75", "covered_count": 2},
+                            "average_delta": {"value": "0.35", "covered_count": 2},
                             "gamma": {"value": "-0.02", "covered_count": 2},
                             "theta": {"value": None, "covered_count": 1},
                             "vega": {"value": "-6", "covered_count": 2},
                             "strike_delta": {"value": "219000", "covered_count": 2},
+                            "assignment_notional": {"value": "294000", "covered_count": 2},
                         },
                     }],
                 })
@@ -266,10 +325,12 @@ class DashboardTest(unittest.TestCase):
                     self.assertEqual(group["metrics"]["gamma"], {"value": "0.04", "covered_count": 1})
                     self.assertEqual(group["metrics"]["theta"], {"value": "-60", "covered_count": 1})
                     self.assertEqual(group["metrics"]["strike_delta"], {"value": "145500", "covered_count": 1})
+                    self.assertEqual(group["metrics"]["assignment_notional"], {"value": "0", "covered_count": 1})
                 with connection(database) as stored:
                     stored.execute("UPDATE contracts SET strike = NULL WHERE instrument = ?", (position["instrument"],))
                 group, = client.get("/api/dashboard").json()["underlying_greeks"]["groups"]
                 self.assertEqual(group["metrics"]["delta"], {"value": None, "covered_count": 0})
+                self.assertEqual(group["metrics"]["average_delta"], {"value": None, "covered_count": 0})
                 self.assertEqual(group["metrics"]["strike_delta"], {"value": None, "covered_count": 0})
 
     def test_legacy_replay_position_without_catalog_remains_in_latest_dashboard(self):
@@ -355,7 +416,8 @@ class DashboardTest(unittest.TestCase):
                 self.assertEqual(state["summary"], {
                     "market_value": None, "pnl": None, "return_rate": None, "count": 2, "valued_count": 1,
                     "estimated_equity": None, "gross_exposure": "247500", "gross_leverage": None,
-                    "leverage_covered_count": 2, "has_estimates": False,
+                    "assignment_notional": "0", "assignment_count": 0, "assignment_covered_count": 0,
+                    "leverage_count": 2, "leverage_covered_count": 2, "has_estimates": False,
                 })
 
                 quotes["ag2701C9700"] = replace(quotes["ag2701C9700"], bid=106)
@@ -687,8 +749,38 @@ class DashboardTest(unittest.TestCase):
                 self.assertEqual(result["items"][0]["underlying"], "ag3009")
                 self.assertEqual(replay.instruments, set())
 
+    def test_assignment_notional_without_quotes_needs_contract_terms_and_excludes_expired_options(self):
+        with TemporaryDirectory() as directory:
+            database = Path(directory) / "account.sqlite3"
+            with TestClient(create_app(database, Replay({}))) as client:
+                added = client.post("/api/positions", json={
+                    "exchange": "SHFE", "instrument": "ag2701C9700", "side": "short",
+                    "quantity": 2, "entry_price": "100",
+                })
+                self.assertEqual(added.status_code, 201)
+                state = client.get("/api/dashboard").json()
+                self.assertEqual(state["summary"]["assignment_notional"], "291000")
+                self.assertIsNone(state["summary"]["gross_exposure"])
+                group, = state["underlying_greeks"]["groups"]
+                self.assertIsNone(group["metrics"]["delta"]["value"])
+                self.assertEqual(group["metrics"]["assignment_notional"], {"value": "291000", "covered_count": 1})
+
+                with connection(database) as stored:
+                    stored.execute("UPDATE contracts SET strike = NULL WHERE instrument = 'ag2701C9700'")
+                state = client.get("/api/dashboard").json()
+                self.assertIsNone(state["summary"]["assignment_notional"])
+                self.assertEqual(state["summary"]["assignment_covered_count"], 0)
+                group, = state["underlying_greeks"]["groups"]
+                self.assertEqual(group["metrics"]["assignment_notional"], {"value": None, "covered_count": 0})
+
+                self.market_clock.now.return_value = datetime(2026, 12, 25, 15, tzinfo=ZoneInfo("Asia/Shanghai"))
+                state = client.get("/api/dashboard").json()
+                self.assertEqual(state["underlying_greeks"]["groups"], [])
+                self.assertEqual(state["summary"]["assignment_notional"], "0")
+                self.assertEqual(state["summary"]["assignment_count"], 0)
+
     def test_expiry_switches_to_minutes_on_last_day_without_quotes(self):
-        with TemporaryDirectory() as directory, patch("dashboard.market_routing.datetime", wraps=datetime) as clock:
+        with TemporaryDirectory() as directory:
             with TestClient(create_app(Path(directory) / "account.sqlite3", Replay({}))) as client:
                 added = client.post("/api/positions", json={
                     "exchange": "SHFE", "instrument": "ag2701C9700", "side": "long",
@@ -703,7 +795,7 @@ class DashboardTest(unittest.TestCase):
                     ("2026-12-26T10:00:00", (0, None)),
                 ]:
                     with self.subTest(instant=instant):
-                        clock.now.return_value = datetime.fromisoformat(instant).replace(
+                        self.market_clock.now.return_value = datetime.fromisoformat(instant).replace(
                             tzinfo=ZoneInfo("Asia/Shanghai"))
                         row, = client.get("/api/dashboard").json()["positions"]
                         self.assertEqual((row["days_to_expiry"], row["minutes_to_expiry"]), expected)

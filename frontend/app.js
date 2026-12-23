@@ -10,7 +10,13 @@ const greekFields = [
     {label: "Theta", key: "theta", unit: "元 / 日"},
     {label: "Vega", key: "vega", unit: "元 / 波动率百分点"},
 ];
-const greekSummaryFields = [...greekFields, {label: "金额（元）", key: "strike_delta", unit: "行权价 × Delta × 乘数"}];
+const greekSummaryFields = [
+    greekFields[0],
+    {label: "平均 Delta", key: "average_delta", unit: "净 Delta ÷ 总手数"},
+    ...greekFields.slice(1),
+    {label: "Delta 金额（元）", key: "strike_delta", unit: "行权价 × Delta × 乘数"},
+    {label: "被行权名义金额（元）", key: "assignment_notional", unit: "行权价 × 卖出手数 × 乘数"},
+];
 const optionTypes = {"1": "Call", "2": "Put"};
 const percent = new Intl.NumberFormat("zh-CN", { style: "percent", maximumFractionDigits: 2 });
 const statuses = {
@@ -396,7 +402,9 @@ createApp({
       quoteNumber: (value) => value == null ? "—" : decimal.format(value),
         greekExposureNumber: (value, field) => {
             const number = Number(value);
-            if (field !== "delta") return Math.abs(number) < 0.5 ? "0" : integer.format(number);
+            if (field !== "delta" && field !== "average_delta") {
+                return Math.abs(number) < 0.5 ? "0" : integer.format(number);
+            }
             return number !== 0 && Math.abs(number) < 0.00001
                 ? number.toExponential(2)
                 : decimal.format(number);

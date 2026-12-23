@@ -49,19 +49,32 @@
             <strong :class="pnlClass(state?.summary.return_rate)">{{ percentage(state?.summary.return_rate) }}</strong>
             <small v-if="state && state.capital === null">设置本金后计算</small>
           </section>
-            <section class="card"
-                     title="总敞口 ÷ 估算账户权益（本金 + 当前持仓浮盈）。期权按 Delta 换算敞口，各笔持仓取绝对值后相加。">
-                <span>总持仓杠杆率 <small v-if="state?.summary.has_estimates">含估算</small></span>
-                <strong>{{ leverageNumber(state?.summary.gross_leverage) }}</strong>
-                <template v-if="state">
-                    <small v-if="state.capital === null">设置本金后计算</small>
-                    <small v-else-if="state.summary.leverage_covered_count < state.summary.count">敞口覆盖
-                        {{ state.summary.leverage_covered_count }} / {{ state.summary.count }} 笔</small>
-                    <small v-else-if="state.summary.estimated_equity == null">持仓估值不完整</small>
-                    <small v-else-if="Number(state.summary.estimated_equity) <= 0">估算权益须为正数</small>
-                    <small v-else>估算权益 {{ money(state.summary.estimated_equity) }}</small>
-                </template>
-            </section>
+        </div>
+        <div class="overview risk-overview" aria-label="账户风险汇总">
+          <section class="card" title="未到期卖出期权按行权价 × 手数 × 合约乘数逐笔相加，认购与认沽不抵消。">
+            <span>被行权名义金额</span>
+            <strong>{{ money(state?.summary.assignment_notional) }}</strong>
+            <template v-if="state">
+              <small v-if="state.summary.assignment_count">未到期卖仓覆盖 {{ state.summary.assignment_covered_count }} / {{ state.summary.assignment_count }} 笔</small>
+              <small v-else>暂无未到期卖仓</small>
+            </template>
+          </section>
+          <section class="card" title="期权按标的价 × Delta × 手数 × 乘数折算，期货按名义价值、现货按市值计算。排除已到期合约，各笔取绝对值后相加。">
+            <span>总实际敞口 <small v-if="state?.summary.has_estimates">含估算</small></span>
+            <strong>{{ money(state?.summary.gross_exposure) }}</strong>
+            <small v-if="state && state.summary.leverage_count">敞口覆盖 {{ state.summary.leverage_covered_count }} / {{ state.summary.leverage_count }} 笔</small>
+          </section>
+          <section class="card" title="总实际敞口 ÷ 估算账户权益（本金 + 当前持仓浮盈）。">
+            <span>总持仓杠杆率 <small v-if="state?.summary.has_estimates">含估算</small></span>
+            <strong>{{ leverageNumber(state?.summary.gross_leverage) }}</strong>
+            <template v-if="state">
+              <small v-if="state.capital === null">设置本金后计算</small>
+              <small v-else-if="state.summary.gross_exposure == null">敞口数据不完整</small>
+              <small v-else-if="state.summary.estimated_equity == null">持仓估值不完整</small>
+              <small v-else-if="Number(state.summary.estimated_equity) <= 0">估算权益须为正数</small>
+              <small v-else>估算权益 {{ money(state.summary.estimated_equity) }}</small>
+            </template>
+          </section>
         </div>
 
         <section v-if="capitalEditing" class="panel editor" aria-labelledby="capital-heading">
@@ -76,7 +89,8 @@
 
           <section v-if="state" class="panel greeks-summary" aria-labelledby="greeks-heading">
               <div class="section-heading">
-                  <h2 id="greeks-heading">标的 Greeks</h2>
+                  <h2 id="greeks-heading">标的 Greeks <small v-if="state.summary.leverage_count < state.summary.count">
+                      已排除到期合约</small></h2>
                   <small v-if="state.underlying_greeks.groups.length">商品 Gamma 按各月标的同步变动 1
                       个报价单位计算</small>
               </div>
@@ -115,7 +129,7 @@
               <p v-if="state.underlying_greeks.unidentified_count" class="greeks-notice" role="status">
                   有 {{ state.underlying_greeks.unidentified_count }} 笔期权无法识别标的
               </p>
-              <p v-else-if="!state.underlying_greeks.groups.length" class="empty">暂无期权持仓</p>
+              <p v-else-if="!state.underlying_greeks.groups.length" class="empty">暂无可汇总的期权持仓</p>
           </section>
 
           <section class="panel holdings" aria-labelledby="holdings-heading">

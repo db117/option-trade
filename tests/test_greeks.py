@@ -367,6 +367,7 @@ class GreeksTest(unittest.TestCase):
                 self.assertEqual((group["exchange"], group["code"]), ("SSE", SPOT))
                 expected_exposures = {
                     "delta": -expected.delta,
+                    "average_delta": -expected.delta,
                     "gamma": -expected.gamma,
                     "theta": -10000 * expected.theta,
                     "vega": -10000 * expected.vega,

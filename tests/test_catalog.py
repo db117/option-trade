@@ -1,12 +1,14 @@
 import json
 import unittest
+from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
 from dashboard.app import create_app
-from dashboard.catalog import ContractCatalog, GreeksUnderlying
+from dashboard.catalog import CHINA, ContractCatalog, GreeksUnderlying
 from dashboard.database import connection
 from test_dashboard import Replay
 
@@ -89,6 +91,8 @@ class CatalogGreeksTest(unittest.TestCase):
 
 class CatalogReadConsistencyTest(unittest.TestCase):
     def test_refresh_between_position_read_and_identification_affects_only_next_snapshot(self):
+        clock = self.enterContext(patch("dashboard.market_routing.datetime", wraps=datetime))
+        clock.now.return_value = datetime(2026, 11, 30, 10, tzinfo=CHINA)
         directory = self.enterContext(TemporaryDirectory())
         path = Path(directory) / "account.sqlite3"
         # WAL 仅用于本测试，让第二个连接能在读事务中途提交目录更新。
