@@ -199,7 +199,10 @@ class DashboardTest(unittest.TestCase):
                 self.assertIsNone(client.get("/api/dashboard").json()["summary"]["gross_leverage"])
                 self.assertEqual(client.put("/api/capital", json={"capital": "99850"}).status_code, 204)
                 with client.websocket_connect("/ws") as stream:
-                    summary = stream.receive_json()["summary"]
+                    state = stream.receive_json()
+                    summary = state["summary"]
+                    group, = state["underlying_greeks"]["groups"]
+                    self.assertEqual(group["metrics"]["net_delta_exposure"], {"value": "82500", "covered_count": 2})
                     self.assertEqual(summary["assignment_notional"], "145500")
                     self.assertEqual((summary["assignment_covered_count"], summary["assignment_count"]), (1, 1))
                     self.assertEqual(summary["gross_exposure"], "247500")
@@ -261,9 +264,9 @@ class DashboardTest(unittest.TestCase):
         quote = Quote("20261127", "20261127", "15:00:00", 105, 104, 106)
         market = Replay({
             "ag2701C9700": quote,
-            "ag2701": quote,
+            "ag2701": replace(quote, last=11000, bid=10999, ask=11001),
             "ag2702P9800": quote,
-            "ag2702": quote,
+            "ag2702": replace(quote, last=12000, bid=11999, ask=12001),
             "ag2703C9800": quote,
             "AG2702": quote,
         })
@@ -312,7 +315,7 @@ class DashboardTest(unittest.TestCase):
                             "gamma": {"value": "-0.02", "covered_count": 2},
                             "theta": {"value": None, "covered_count": 1},
                             "vega": {"value": "-6", "covered_count": 2},
-                            "strike_delta": {"value": "219000", "covered_count": 2},
+                            "net_delta_exposure": {"value": "255000", "covered_count": 2},
                             "assignment_notional": {"value": "294000", "covered_count": 2},
                         },
                     }],
@@ -324,14 +327,14 @@ class DashboardTest(unittest.TestCase):
                     self.assertEqual(group["position_count"], 1)
                     self.assertEqual(group["metrics"]["gamma"], {"value": "0.04", "covered_count": 1})
                     self.assertEqual(group["metrics"]["theta"], {"value": "-60", "covered_count": 1})
-                    self.assertEqual(group["metrics"]["strike_delta"], {"value": "145500", "covered_count": 1})
+                    self.assertEqual(group["metrics"]["net_delta_exposure"], {"value": "165000", "covered_count": 1})
                     self.assertEqual(group["metrics"]["assignment_notional"], {"value": "0", "covered_count": 1})
                 with connection(database) as stored:
                     stored.execute("UPDATE contracts SET strike = NULL WHERE instrument = ?", (position["instrument"],))
                 group, = client.get("/api/dashboard").json()["underlying_greeks"]["groups"]
                 self.assertEqual(group["metrics"]["delta"], {"value": None, "covered_count": 0})
                 self.assertEqual(group["metrics"]["average_delta"], {"value": None, "covered_count": 0})
-                self.assertEqual(group["metrics"]["strike_delta"], {"value": None, "covered_count": 0})
+                self.assertEqual(group["metrics"]["net_delta_exposure"], {"value": None, "covered_count": 0})
 
     def test_legacy_replay_position_without_catalog_remains_in_latest_dashboard(self):
         with TemporaryDirectory() as directory:

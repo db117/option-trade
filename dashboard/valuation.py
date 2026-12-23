@@ -9,7 +9,7 @@ from dashboard.greeks import PRICING_MODELS, Greeks, PricingModel
 from dashboard.market import Quote
 from dashboard.market_routing import PositionQuotes
 
-UnderlyingMetric = Literal["delta", "average_delta", "gamma", "theta", "vega", "strike_delta", "assignment_notional"]
+UnderlyingMetric = Literal["delta", "average_delta", "gamma", "theta", "vega", "net_delta_exposure", "assignment_notional"]
 
 
 @dataclass(frozen=True)
@@ -44,6 +44,7 @@ class PositionValuation:
     mark: Decimal | None
     mark_source: Literal["mid", "last"] | None
     pnl: Decimal | None
+    signed_exposure: Decimal | None
     assignment_notional: Decimal | None
     greeks: Greeks | None
     greeks_model: PricingModel | None
@@ -99,19 +100,18 @@ def _sum_position_greeks(
     positions: Sequence[tuple[PositionForValuation, PositionValuation]],
 ) -> dict[UnderlyingMetric, GreekExposure]:
     values: dict[UnderlyingMetric, list[Decimal]] = {
-        "delta": [], "gamma": [], "theta": [], "vega": [], "strike_delta": [], "assignment_notional": [],
+        "delta": [], "gamma": [], "theta": [], "vega": [], "net_delta_exposure": [], "assignment_notional": [],
     }
     for position, valued in positions:
         if valued.assignment_notional is not None:
             values["assignment_notional"].append(valued.assignment_notional)
+        if valued.signed_exposure is not None:
+            values["net_delta_exposure"].append(valued.signed_exposure)
         greeks = valued.greeks
         if greeks is None:
             continue
         if greeks.delta is not None:
-            delta = Decimal(str(greeks.delta)) * position.signed_quantity
-            values["delta"].append(delta)
-            if position.strike is not None:
-                values["strike_delta"].append(Decimal(str(position.strike)) * delta * position.multiplier)
+            values["delta"].append(Decimal(str(greeks.delta)) * position.signed_quantity)
         for field, scale in (
             ("gamma", position.signed_quantity),
             ("theta", position.signed_units),
@@ -145,17 +145,17 @@ def _mark(quote: Quote | None, quote_mode: str) -> tuple[Decimal | None, Literal
     return None, None
 
 
-def _gross_position_exposure(
+def _signed_position_exposure(
     position: PositionForValuation, mark: Decimal | None, greeks: Greeks | None,
 ) -> Decimal | None:
-    units = abs(position.signed_units)
+    units = position.signed_units
     if not position.option_type:
-        return abs(mark * units) if mark is not None else None
-    # 期权敞口沿用计算 Delta 的标的价，多空仓位不抵消。
+        return mark * units if mark is not None else None
+    # 每笔沿用计算 Delta 的标的价。标的汇总保留方向，账户总敞口逐笔取绝对值。
     pricing = position.quotes.greeks_inputs
     if greeks is None or greeks.delta is None or pricing is None:
         return None
-    return abs(Decimal(str(greeks.delta)) * Decimal(str(pricing.underlying_price)) * units)
+    return Decimal(str(greeks.delta)) * Decimal(str(pricing.underlying_price)) * units
 
 
 def value_account(
@@ -198,6 +198,7 @@ def value_account(
             mark=mark,
             mark_source=mark_source,
             pnl=pnl,
+            signed_exposure=None if expired else _signed_position_exposure(position, mark, greeks),
             assignment_notional=assignment,
             greeks=greeks,
             greeks_model=position.quotes.pricing_model if greeks else None,
@@ -208,9 +209,8 @@ def value_account(
         if expired:
             continue
         leverage_count += 1
-        exposure = _gross_position_exposure(position, mark, greeks)
-        if exposure is not None:
-            exposures.append(exposure)
+        if valued.signed_exposure is not None:
+            exposures.append(abs(valued.signed_exposure))
         if position.option_type:
             if position.greeks_underlying is None:
                 unidentified_count += 1

@@ -371,7 +371,7 @@ class GreeksTest(unittest.TestCase):
                     "gamma": -expected.gamma,
                     "theta": -10000 * expected.theta,
                     "vega": -10000 * expected.vega,
-                    "strike_delta": -2.95 * expected.delta * 10000,
+                    "net_delta_exposure": -2.97 * expected.delta * 10000,
                 }
                 for field, value in expected_exposures.items():
                     exposure = group["metrics"][field]
